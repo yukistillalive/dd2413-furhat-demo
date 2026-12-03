@@ -1,0 +1,437 @@
+"""Offline tests for the experiment mode. From python/:
+
+    python -m unittest discover -s experiment -p 'test_*.py' -t .
+
+Real code: InterviewConversation, InteractionController, ExperimentScenarioManager,
+GolemGUI, ConversationLog. Fake: the robot (ScriptedFurhat: each listen returns the
+next scripted answer and moves a fake clock) and Gemini (fake _generate).
+"""
+import asyncio
+import dataclasses
+import os
+import sqlite3
+import tempfile
+import unittest
+
+from gui import GolemGUI
+from interaction.controller import AWAKE, DORMANT, RESTING, SUMMONING, SUMMON_LINES, InteractionConfig, \
+    InteractionController
+from interaction.test_interaction import ScriptedFurhat
+from store import ConversationLog
+
+from experiment import script
+from experiment.app import Experiment
+from experiment.conditions import ExperimentScenarioManager, interaction_config, make_scenario
+from experiment.interview import InterviewConversation, is_skip_request
+
+SILENCE = ("", script.NO_SPEECH_TIMEOUT_S)
+FOLLOW = "That sounds like it mattered to you. What made it stand out?"
+THANKS = "Thank you for telling me about that."
+Q1, Q2, Q3 = (text for _, text in script.QUESTIONS)
+INTRO_N = script.INTRO["normal"]
+INTRO_G = script.INTRO["golem"]
+
+
+def reply(say, emotion="warm", skip=False, concern=False):
+    import json
+    return json.dumps({"say": say, "emotion": emotion, "skip": skip, "concern": concern})
+
+
+def answers(n, text="I went hiking with my friends last weekend."):
+    return [(f"{text} ({i + 1})", 2.0) for i in range(n)]
+
+
+class CapturingFurhat(ScriptedFurhat):
+    async def request_listen_start(self, **kw):
+        self.listen_kwargs = kw
+        await super().request_listen_start(**kw)
+
+    async def request_listen_config(self, **kw):
+        self.listen_config = kw
+        await super().request_listen_config(**kw)
+
+
+class ExperimentRig(unittest.IsolatedAsyncioTestCase):
+    """Builds the experiment for one condition with a scripted participant."""
+
+    condition = "normal"
+
+    async def build(self, listens, condition=None, rounds=3, questions=script.QUESTIONS, db=None):
+        condition = condition or self.condition
+        self.furhat = CapturingFurhat(listens)
+        self.scenario = ExperimentScenarioManager(condition)
+        self.scenario.bind(self.furhat)
+        self.scenario.builtin_blinking = False
+        await self.scenario.apply()
+        self.gui = GolemGUI(self.furhat)
+        self.gui.face.led_allowed = lambda: not self.scenario.owns_led()
+        self.furhat.gui = self.gui
+        await self.gui.golem.sleep()
+        self.log = ConversationLog(db) if db else None
+        self.alerts = []
+        self.conv = InterviewConversation(self.furhat, self.scenario, condition=condition, participant="P01",
+                                          rounds=rounds, questions=questions, api_key="offline-test",
+                                          gui=self.gui, log=self.log, alert=self.alerts.append)
+        self.conv.clock = lambda: self.furhat.now
+        self.conv.filler_delay_s = 5.0   # no filler unless a test wants one
+        self.prompts = []
+        self.model = []   # queued raw replies / exceptions / ("slow", seconds); empty -> FOLLOW or THANKS
+
+        async def fake_generate(contents, remember, use_json=True):
+            self.prompts.append(contents)
+            if self.model:
+                item = self.model.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                if isinstance(item, tuple):
+                    await asyncio.sleep(item[1])
+                    return reply(FOLLOW)
+                return item
+            final = "Do not ask any question" in contents[-1].parts[-1].text
+            return reply(THANKS if final else FOLLOW)
+
+        self.conv._generate = fake_generate
+        self.controller = InteractionController(
+            self.furhat, self.gui, self.conv, self.scenario, config=interaction_config(condition),
+            clock=lambda: self.furhat.now, log=lambda *_: None, store=self.log,
+            can_wake=lambda: not self.conv.finished)
+        self.experiment = Experiment(self.conv, self.controller)
+        self.seq = 0
+        await self.controller.start()
+        self.task = asyncio.create_task(self.conv.run())
+        await asyncio.sleep(0.05)
+
+    async def asyncTearDown(self):
+        if not hasattr(self, "conv"):
+            return
+        await self.conv.stop()
+        await self.controller.stop()
+        await asyncio.wait({self.task}, timeout=2)
+        await self.scenario.aclose()
+        if self.log:
+            self.log.close()
+
+    async def state(self, zone, event=None, user="u1", settle=0.05):
+        events = []
+        if event:
+            self.seq += 1
+            events.append({"name": event, "sequence": self.seq, "user_id": user})
+        visible = zone in ("far", "interaction")
+        await self.controller.on_state(dict(status="ok", zone=zone, target_visible=visible, events=events))
+        await asyncio.sleep(settle)
+
+    async def until(self, condition, timeout=3.0):
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while not condition():
+            if loop.time() > end:
+                self.fail(f"timed out; spoken so far: {self.spoken()}")
+            await asyncio.sleep(0.02)
+
+    async def walk_in(self):
+        await self.state("interaction", "person_entered")
+        # a short fake interview can be over (RESTING) before the first poll
+        await self.until(lambda: any(b == AWAKE for _, _, b, _ in self.controller.transitions))
+
+    def spoken(self):
+        return [kw["text"] for _, call, kw in self.furhat.calls if call == "speak"]
+
+
+class InterviewFlowTests(ExperimentRig):
+    async def test_full_run_speaking_order(self):
+        await self.build(answers(9))
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        per_question = [FOLLOW, FOLLOW, THANKS]
+        expected = [*INTRO_N, Q1, *per_question, Q2, *per_question, Q3, *per_question, script.CLOSING]
+        self.assertEqual(self.spoken(), expected)
+        await self.until(lambda: self.controller.state == RESTING)
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.gui.golem.awake, "closing line -> sleep()")
+        self.assertFalse(self.conv.session_active)
+
+    async def test_rounds_setting(self):
+        await self.build(answers(3), rounds=1)
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, THANKS, Q2, THANKS, Q3, THANKS, script.CLOSING])
+        for contents in self.prompts:
+            self.assertIn("Do not ask any question", contents[-1].parts[-1].text, "rounds=1: every answer is the last")
+
+    async def test_two_rounds(self):
+        await self.build(answers(2), rounds=2, questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, THANKS, script.CLOSING])
+
+    async def test_instruction_is_sent_but_not_stored(self):
+        await self.build(answers(2), rounds=2, questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        last = self.prompts[-1][-1].parts[-1].text
+        self.assertIn(Q1, last, "the instruction carries the current question")
+        self.assertIn("(2)", last, "... and the participant's answer")
+        history = [p.text for c in self.conv.history for p in c.parts]
+        self.assertFalse(any("Interview question" in t for t in history), "no instructions in the history")
+        self.assertIn(answers(2)[0][0], history)
+        self.assertIn(FOLLOW, history)
+        roles = [c.role for c in self.prompts[-1]]
+        self.assertTrue(all(a != b for a, b in zip(roles, roles[1:])), "same-role neighbours are merged")
+
+    async def test_listen_settings(self):
+        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.furhat.listen_kwargs["end_speech_timeout"], 2.5)
+        phrases = self.furhat.listen_config["phrases"]
+        self.assertNotIn("golem mode", phrases, "no voice mode switching in the experiment")
+        self.assertIn("skip", phrases)
+
+
+class SkipTests(ExperimentRig):
+    async def run_until_q2(self, listens, **kw):
+        await self.build(listens, questions=script.QUESTIONS[:2], **kw)
+        await self.walk_in()
+        await self.until(lambda: Q2 in self.spoken())
+
+    def events(self, kind):
+        return [d for t, d in self.logged_events if t == kind]
+
+    async def asyncSetUp(self):
+        self.logged_events = []
+
+    async def build(self, *a, **kw):
+        await super().build(*a, **kw)
+        original = self.conv._log_event
+
+        async def capture(type_, detail=""):
+            self.logged_events.append((type_, detail))
+            await original(type_, detail)
+        self.conv._log_event = capture
+
+    async def test_short_skip_word(self):
+        await self.run_until_q2([("Um, can we skip this one please?", 2.0)])
+        self.assertEqual(self.spoken()[-3:], [Q1, script.SKIP_LINE, Q2])
+        self.assertEqual(self.prompts, [], "a skip word needs no Gemini call")
+        self.assertTrue(self.events("skip")[0].startswith("Q1: keyword"))
+
+    async def test_passed_is_not_a_skip(self):
+        await self.build([("I passed my exam last week.", 2.0)], questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: FOLLOW in self.spoken())
+        self.assertNotIn(script.SKIP_LINE, self.spoken())
+
+    async def test_model_skip_flag(self):
+        await self.build([("Honestly that's something I would really rather keep to myself today", 2.0)],
+                         questions=script.QUESTIONS[:2])
+        self.model = [reply("", skip=True)]
+        await self.walk_in()
+        await self.until(lambda: Q2 in self.spoken())
+        self.assertEqual(self.spoken()[-3:], [Q1, script.SKIP_LINE, Q2])
+        self.assertEqual(self.events("skip"), ["Q1: model"])
+
+    async def test_silence_prompt_then_skip(self):
+        await self.run_until_q2([SILENCE] * 4)
+        self.assertEqual(self.spoken()[-4:], [Q1, script.SILENCE_PROMPT, script.SKIP_LINE, Q2])
+        self.assertEqual(self.events("skip"), ["Q1: silence"])
+
+    async def test_answer_after_silence_prompt_counts(self):
+        await self.build([SILENCE, SILENCE, ("Well, I cooked dinner for my family.", 2.0)],
+                         questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: FOLLOW in self.spoken())
+        self.assertEqual(self.spoken()[-3:], [Q1, script.SILENCE_PROMPT, FOLLOW])
+
+    async def test_experimenter_skip(self):
+        await self.build([], questions=script.QUESTIONS[:2])   # the participant says nothing yet
+        await self.walk_in()
+        await self.until(lambda: Q1 in self.spoken())
+        await asyncio.sleep(0.05)
+        out = await self.experiment.command("skip")
+        self.assertIn("Q1", out)
+        await self.until(lambda: Q2 in self.spoken())
+        self.assertEqual(self.spoken()[-3:], [Q1, script.SKIP_LINE, Q2])
+        self.assertEqual(self.events("skip"), ["Q1: experimenter"])
+
+    async def test_skip_words(self):
+        for text in ("skip", "Skip.", "pass", "I'll pass", "next question please", "I'd rather not say",
+                     "I prefer not to answer that", "I don't want to answer this one", "uh skip it",
+                     "can we skip the question"):
+            self.assertTrue(is_skip_request(text), text)
+        for text in ("I passed my exam", "I skip breakfast most days", "My friend passed away last year",
+                     "I would rather not have gone to work but I did it anyway because I had to",
+                     "We played the next question game", "", "it was nice"):
+            self.assertFalse(is_skip_request(text), text)
+
+
+class GeminiFallbackTests(ExperimentRig):
+    async def test_error_timeout_and_empty_use_fixed_lines(self):
+        await self.build(answers(3), questions=script.QUESTIONS[:1])
+        self.conv.reply_timeout_s = 0.1
+        self.model = [RuntimeError("boom"), ("slow", 1.0), ""]   # error, timeout, empty (API error)
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, script.FALLBACK_FOLLOWUP, script.FALLBACK_FOLLOWUP,
+                                         script.FALLBACK_THANKS, script.CLOSING])
+
+    async def test_filler_while_waiting(self):
+        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        self.conv.filler_delay_s = 0.05
+        self.model = [("slow", 0.2)]
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken()[2:5], [Q1, "Hmm...", FOLLOW])
+
+    async def test_concern(self):
+        await self.build(answers(1, "Lately I sometimes think about hurting myself"), questions=script.QUESTIONS[:2])
+        self.model = [reply("I'm really sorry you're carrying that.", emotion="solemn", concern=True)]
+        await self.walk_in()
+        await self.until(lambda: Q2 in self.spoken())
+        self.assertEqual(self.spoken()[-3:], [Q1, "I'm really sorry you're carrying that.", Q2])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("P01", self.alerts[0])
+
+
+class WakeTests(ExperimentRig):
+    async def far_for(self, seconds):
+        await self.state("far", "person_entered")
+        for _ in range(int(seconds)):
+            self.furhat.now += 1
+            await self.state("far")
+
+    async def test_normal_does_not_summon(self):
+        await self.build([], condition="normal")
+        await self.far_for(15)
+        self.assertEqual(self.controller.state, DORMANT)
+        self.assertEqual(self.spoken(), [])
+        await self.state("interaction")
+        await self.until(lambda: INTRO_N[0] in self.spoken())
+        self.assertEqual(self.controller.state, AWAKE)
+
+    async def test_golem_summons(self):
+        await self.build([], condition="golem")
+        await self.far_for(3)
+        self.assertEqual(self.controller.state, SUMMONING)
+        self.assertEqual(self.spoken(), [SUMMON_LINES[0]])
+        await self.state("interaction")
+        await self.until(lambda: INTRO_G[1] in self.spoken())
+        self.assertEqual(self.spoken()[1:3], list(INTRO_G))
+
+    async def test_no_wake_after_finish_until_next(self):
+        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.controller.state == RESTING)
+        said = len(self.spoken())
+        await self.state("far")                 # step back ...
+        await self.state("interaction")         # ... and come close again
+        self.assertEqual(self.controller.state, RESTING)
+        await self.state("none", "person_left")
+        self.furhat.now += 6
+        await self.state("none")
+        self.assertEqual(self.controller.state, DORMANT)
+        await self.state("interaction", "person_entered", user="u2")
+        self.furhat.now += 3
+        await self.state("interaction")
+        self.assertEqual(self.controller.state, DORMANT, "finished: stays asleep until next")
+        self.assertEqual(len(self.spoken()), said)
+        out = await self.experiment.command("next P02")
+        self.assertIn("P02", out)
+        await self.state("interaction")
+        self.assertEqual(self.controller.state, DORMANT, "the person already there is not the new participant")
+        self.furhat.script = answers(1)
+        await self.state("none", "person_left", user="u2")
+        await self.state("interaction", "person_entered", user="u3")
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken()[said:], [*INTRO_N, Q1, THANKS, script.CLOSING])
+        self.assertEqual(self.conv.participant, "P02")
+
+    async def test_left_mid_interview_resumes_current_question(self):
+        await self.build(answers(1), questions=script.QUESTIONS[:2])
+        await self.walk_in()
+        await self.until(lambda: FOLLOW in self.spoken())
+        await asyncio.sleep(0.05)
+        await self.state("none", "person_left")
+        self.furhat.now += 6
+        await self.state("none")
+        self.assertEqual(self.controller.state, DORMANT)
+        await self.until(lambda: not self.conv.session_active)
+        said = len(self.spoken())
+        self.furhat.script = answers(3)
+        await self.state("interaction", "person_entered", user="u2")
+        await self.until(lambda: Q2 in self.spoken()[said:])
+        self.assertEqual(self.spoken()[said:said + 5], [script.WELCOME_BACK, Q1, FOLLOW, FOLLOW, THANKS],
+                         "no introduction again; the current question starts over")
+        self.assertNotIn(INTRO_N[0], self.spoken()[said:])
+
+    async def test_status_command(self):
+        await self.build([], questions=script.QUESTIONS[:1])
+        out = await self.experiment.command("status")
+        self.assertIn("P01", out)
+        self.assertIn("DORMANT", out)
+        self.assertIn("Unknown command", await self.experiment.command("golem"))
+
+
+class ConditionTests(unittest.TestCase):
+    def test_scenarios_differ_only_in_name_and_led(self):
+        normal, golem = make_scenario("normal"), make_scenario("golem")
+        self.assertEqual(dataclasses.replace(normal, name=golem.name, led_frames=golem.led_frames), golem)
+        self.assertNotEqual(normal.led_frames, golem.led_frames)
+        self.assertIsNone(normal.furhat_gender, "startup voice, not the golem male voice")
+        self.assertEqual(ExperimentScenarioManager("normal").instruction_text(),
+                         ExperimentScenarioManager("golem").instruction_text())
+
+    def test_interaction_configs_differ_only_in_summon_and_led(self):
+        normal, golem = interaction_config("normal"), interaction_config("golem")
+        self.assertFalse(normal.summon)
+        self.assertTrue(golem.summon)
+        self.assertEqual(dataclasses.replace(normal, summon=True, dormant_led=golem.dormant_led), golem)
+        self.assertNotEqual(normal.dormant_led, InteractionConfig().dormant_led, "no brown ember")
+        self.assertIsNone(golem.opening_cue, "no clothing line")
+
+    def test_demo_defaults_unchanged(self):
+        config = InteractionConfig()
+        self.assertTrue(config.summon)
+        self.assertTrue(config.rewake_after_rest)
+        self.assertEqual(config.dormant_led, "#140802")
+        self.assertIsNotNone(config.opening_cue)
+
+
+class DatabaseTests(ExperimentRig):
+    async def test_participant_question_and_round_are_logged(self):
+        path = os.path.join(tempfile.mkdtemp(), "study.db")
+        await self.build(answers(2) + [("skip", 1.0)], rounds=2, questions=script.QUESTIONS[:2], db=path)
+        self.model = [reply("", skip=False)]   # first reply unusable -> fallback event
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        await self.until(lambda: self.controller.state == RESTING)
+        await self.experiment.command("next P02")
+        await asyncio.sleep(0.2)
+        await self.conv.stop()
+        await asyncio.wait({self.task}, timeout=2)
+        self.log.close()
+        self.log = None
+        db = sqlite3.connect(path)
+        sessions = db.execute("SELECT id, participant, condition FROM sessions ORDER BY id").fetchall()
+        self.assertEqual([(p, c) for _, p, c in sessions], [("P01", "normal"), ("P02", "normal")])
+        first = sessions[0][0]
+        rows = db.execute("SELECT role, source, question, round, text FROM messages WHERE session_id=? ORDER BY id",
+                          (first,)).fetchall()
+        self.assertEqual([(r[0], r[1], r[2], r[3]) for r in rows], [
+            ("robot", "intro", None, None), ("robot", "intro", None, None),
+            ("robot", "question", "Q1", 0),
+            ("user", "asr", "Q1", 1), ("robot", "reply", "Q1", 1),
+            ("user", "asr", "Q1", 2), ("robot", "reply", "Q1", 2),
+            ("robot", "question", "Q2", 0),
+            ("user", "asr", "Q2", 1), ("robot", "skip", "Q2", 1),
+            ("robot", "closing", None, None),
+        ])
+        self.assertEqual(rows[4][4], script.FALLBACK_FOLLOWUP)
+        events = db.execute("SELECT type, detail FROM events WHERE session_id=? ORDER BY id", (first,)).fetchall()
+        kinds = [t for t, _ in events]
+        self.assertEqual([d for t, d in events if t == "question"], ["Q1", "Q2"])
+        self.assertIn("fallback", kinds)
+        self.assertIn(("skip", "Q2: keyword: skip"), events)
+
+
+if __name__ == "__main__":
+    unittest.main()
