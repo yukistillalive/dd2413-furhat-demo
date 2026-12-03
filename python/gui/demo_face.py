@@ -1,4 +1,6 @@
-"""Cycle through every primitive and expression so they can be checked on the robot.
+"""
+一个测试脚本，它让机器人把你做的所有动作和表情挨个做一遍，每个停 2.5 秒，方便你在机器人上一个个检查效果。
+Cycle through every primitive and expression so they can be checked on the robot.
 
     cd python
     python -m gui.demo_face --host 127.0.0.1          # virtual Furhat

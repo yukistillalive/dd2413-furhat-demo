@@ -66,6 +66,25 @@ interaction zone. `--interaction` needs `--gui` and the camera (no `--no-vision`
   stands in the interaction zone: the controller calls `conversation.set_visitor_close()`,
   so nobody is prompted while walking off or during the person_left grace.
 
+## Configuration (used by the experiment)
+
+`InteractionConfig` defaults are the lab behaviour above. The experiment
+(`experiment/`, `--experiment`) changes only these fields and one callback:
+
+| field / argument | default | experiment |
+|---|---|---|
+| `summon` | `True` | `False` in the normal condition: no SUMMONING, the far zone does nothing |
+| `summon_lines` | `SUMMON_LINES` (the two lab lines) | `script.SUMMON_LINES` (golem condition) |
+| `opening_cue` | the clothing cue | `None` (the interview speaks its own introduction) |
+| `fallback_greeting`, `return_line` | lab lines | unused by the interview |
+| `rewake_after_rest` | `True` | `False`: RESTING (after the closing line) never wakes by stepping back and returning |
+| `dormant_led` | `#140802` | a dim version of the condition's colour |
+| `can_wake` (controller argument) | always `True` | `not conversation.finished`: no SUMMONING or AWAKE after the interview |
+
+`controller.reset()` forgets the current visitor and goes DORMANT (`next <ID>`).
+`controller.rest(reason)` is the conversation's `on_rest` hook (silence farewell in the lab,
+closing line in the experiment).
+
 ## Who owns the LED
 
 One owner at a time:

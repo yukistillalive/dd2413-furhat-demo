@@ -55,10 +55,10 @@ class ListeningFurhat(replay.FakeFurhat):
     """FakeFurhat whose listen ends after a short silence, like a quiet room."""
 
     async def request_listen_config(self, **kw):
-        self._record("listen_config")
+        self._note_call("listen_config")
 
     async def request_listen_start(self, **kw):
-        self._record("listen_start")
+        self._note_call("listen_start")
         asyncio.get_running_loop().call_later(
             0.02, lambda: asyncio.ensure_future(self._dispatch(Events.response_listen_end)))
 
@@ -163,10 +163,10 @@ class ScriptedFurhat(replay.FakeFurhat):
         self.trace.append((call, text, self.gui.idle.mode, self.gui.face.expression))
 
     async def request_listen_config(self, **kw):
-        self._record("listen_config")
+        self._note_call("listen_config")
 
     async def request_listen_start(self, **kw):
-        self._record("listen_start")
+        self._note_call("listen_start")
         self.snapshot("listen", None)
         if not self.script:
             return   # nothing more to hear: the listen stays open until the test stops

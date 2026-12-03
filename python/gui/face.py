@@ -4,7 +4,8 @@ import random
 
 from furhat_realtime_api import AsyncFurhatClient, Events
 
-# Built-in Furhat gesture names (validated by the robot, not by the Python client)
+#将Furhat里有的一些指令，包装一下
+# Furhat 自带手势的名字。Built-in Furhat gesture names (validated by the robot, not by the Python client)
 BLINK, NOD, SMILE = "Blink", "Nod", "Smile"
 CLOSE_EYES, OPEN_EYES = "CloseEyes", "OpenEyes"
 BROW_RAISE, BROW_FROWN = "BrowRaise", "BrowFrown"

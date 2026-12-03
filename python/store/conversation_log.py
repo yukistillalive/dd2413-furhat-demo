@@ -6,6 +6,7 @@ so every row can be traced to one participant without guessing from robot-side
 tracking IDs. Run the program once per participant.
 
     sessions     one per program run: participant_id, started_at, ended_at, model, scenario, system_prompt
+                 (experiment: one per participant, also after `next <ID>`; plus condition)
     messages     what was said: user (asr) and robot (opening, reply, filler, summon, ...)
     events       technical events: skips, rate limits, errors, silence prompts, behaviour changes, ...
 
@@ -74,9 +75,11 @@ CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
 # (Tables from the visit-based version - visits, perception, transitions - are left
 # untouched in old files and are no longer written.)
 ADDED_COLUMNS = {
-    "sessions": {"participant_id": "TEXT"},
+    "sessions": {"participant_id": "TEXT",
+                 "condition": "TEXT"},                       # experiment: normal | golem
     "messages": {"t": "REAL", "source": "TEXT", "mode": "TEXT", "emotion": "TEXT",
-                 "latency_ms": "INTEGER", "raw_text": "TEXT"},
+                 "latency_ms": "INTEGER", "raw_text": "TEXT",
+                 "question": "TEXT", "round": "INTEGER"},    # experiment: "Q1", answer number
     "events": {"t": "REAL"},
 }
 
@@ -132,12 +135,14 @@ class ConversationLog:
 
     # ---- session = program run = one participant ----
 
-    async def start_session(self, model: str, scenario: str, system_prompt: str) -> int:
+    async def start_session(self, model: str, scenario: str, system_prompt: str, *,
+                            condition: str | None = None) -> int:
+        """Start a session for self.participant_id. condition: experiment group (normal | golem)."""
         self._t0 = self.clock()
         self.session_id = await self._exec(
-            "INSERT INTO sessions(participant_id, started_at, model, scenario, system_prompt)"
-            " VALUES (?,?,?,?,?)",
-            (self.participant_id, _now(), model, scenario, system_prompt))
+            "INSERT INTO sessions(participant_id, started_at, model, scenario, system_prompt, condition)"
+            " VALUES (?,?,?,?,?,?)",
+            (self.participant_id, _now(), model, scenario, system_prompt, condition))
         return self.session_id
 
     async def end_session(self):
@@ -149,17 +154,22 @@ class ConversationLog:
     async def log_message(self, role: str, text: str, interrupted: bool = False, *,
                           source: str | None = None, mode: str | None = None,
                           emotion: str | None = None, latency_ms: int | None = None,
-                          raw_text: str | None = None):
-        """source: asr | opening | reply | cue | filler | silence_prompt | summon | system.
-        latency_ms: from the end of the participant's speech until the robot starts to answer."""
+                          raw_text: str | None = None, question: str | None = None,
+                          round: int | None = None):
+        """source: asr | opening | reply | cue | filler | silence_prompt | summon | system;
+        in the experiment also intro | question | transition | skip | repeat_request | repeat |
+        repeat_limit | closing | welcome_back.
+        latency_ms: from the end of the participant's speech until the robot starts to answer.
+        question / round (experiment): e.g. "Q1" and the answer number (0 = the question itself)."""
         text = text.strip()
         if not text or self.session_id is None:
             return
         await self._exec(
             "INSERT INTO messages(session_id, t, ts, role, text, source, mode,"
-            " emotion, latency_ms, raw_text, interrupted) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " emotion, latency_ms, raw_text, interrupted, question, round)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (self.session_id, self._t(), _now(), role, text, source, mode,
-             emotion, latency_ms, raw_text, int(interrupted)))
+             emotion, latency_ms, raw_text, int(interrupted), question, round))
 
     async def log_event(self, type_: str, detail: str = ""):
         if self.session_id is None:

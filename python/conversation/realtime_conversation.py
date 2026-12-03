@@ -37,6 +37,8 @@ FILLER_DELAY_S = 3.0
 FILLER_LINE = "Hmm... let me consider."
 # One empty listen ends after NO_SPEECH_TIMEOUT_S; SILENCE_S is about two of them.
 NO_SPEECH_TIMEOUT_S = 5.0
+# Pause after which Furhat decides the visitor has finished speaking.
+END_SPEECH_TIMEOUT_S = 1.8
 SILENCE_S = 9.0
 SILENCE_PROMPT = "Do you have a question for me, traveller?"
 SILENCE_FAREWELL = ("If you have no questions, I shall return to my slumber. "
@@ -93,6 +95,8 @@ class RealtimeConversation:
         self._opening: tuple[str, str] | None = None
         self.clock = time.monotonic
         self.filler_delay_s = FILLER_DELAY_S
+        self.filler_line = FILLER_LINE
+        self.end_speech_timeout = END_SPEECH_TIMEOUT_S
         self._filler_started = False
         # Silence in a session (wait_for_session only): when the current silence began,
         # and 0 = nothing done yet, 1 = prompted once (the next silence ends the session).
@@ -188,7 +192,7 @@ class RealtimeConversation:
                 await self.furhat.request_attend_user()
             await self.furhat.request_listen_config(
                 languages=["en-US"],
-                phrases=behavior_command_phrases(),
+                phrases=self.listen_phrases(),
             )
             if not self.wait_for_session:
                 await self._speak_cue(switched=False)
@@ -253,6 +257,10 @@ class RealtimeConversation:
             await self._set_state("stopped")
             if self.log:
                 await self.log.end_session()
+
+    def listen_phrases(self) -> list[str]:
+        """Phrases Furhat's recognizer should prefer (here: the behavior switch commands)."""
+        return behavior_command_phrases()
 
     async def _wait_for_session_change(self):
         stop = asyncio.ensure_future(self.stop_event.wait())
@@ -339,17 +347,17 @@ class RealtimeConversation:
         return say
 
     async def _filler_after_delay(self, session_id: int):
-        """Say FILLER_LINE if the model is still busy after filler_delay_s. The face stays "thinking"."""
+        """Say self.filler_line if the model is still busy after filler_delay_s. The face stays "thinking"."""
         await asyncio.sleep(self.filler_delay_s)
         if (not self._in_session(session_id) or self.stop_event.is_set()
                 or self.behavior_changed.is_set()):
             return
         self._filler_started = True
-        await self._log_event("filler", FILLER_LINE)
+        await self._log_event("filler", self.filler_line)
         if self.gui:
             self.gui.idle.filler_speaking = True
         try:
-            await self._speak(FILLER_LINE, source="filler")
+            await self._speak(self.filler_line, source="filler")
         finally:
             if self.gui:
                 self.gui.idle.filler_speaking = False
@@ -532,7 +540,7 @@ class RealtimeConversation:
                 stop_robot_start=True,
                 stop_user_end=True,
                 no_speech_timeout=NO_SPEECH_TIMEOUT_S,
-                end_speech_timeout=1.8,
+                end_speech_timeout=self.end_speech_timeout,
             )
             return await asyncio.wait_for(future, timeout=40.0)
         except asyncio.TimeoutError:

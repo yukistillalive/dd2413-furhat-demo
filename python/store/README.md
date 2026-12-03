@@ -24,6 +24,11 @@ participant**: stop it (Ctrl+C) after each person and start it again with the ne
 Everything logged during the run carries the `session_id`, and the session row holds the
 `participant_id`.
 
+**Experiment mode** (`--experiment`, see `experiment/README.md`) is the one exception: the
+ID is given with `--participant` (no console question), and the experimenter's `next <ID>`
+ends the current session and starts a new one for the next participant in the same run.
+So there it is still one session per participant, but not one per run.
+
 Only conversation data is stored: what was said and technical events. No audio, no camera
 frames, no distance or tracking data, no state transitions.
 
@@ -31,8 +36,8 @@ frames, no distance or tracking data, no state transitions.
 
 | Table | One row per | Main columns |
 |---|---|---|
-| `sessions` | program run = participant | `participant_id`, `started_at`, `ended_at`, `model`, `scenario`, `system_prompt` |
-| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text`, `interrupted` |
+| `sessions` | program run = participant | `participant_id`, `started_at`, `ended_at`, `model`, `scenario`, `system_prompt`, `condition` (experiment) |
+| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text`, `interrupted`, `question`, `round` (experiment) |
 | `events` | technical event | `type`, `detail` (skips, rate limits, errors, silence prompts, behaviour changes, filler, ...) |
 
 `messages` and `events` have `session_id`, `t` (seconds since the session started) and
@@ -41,6 +46,10 @@ frames, no distance or tracking data, no state transitions.
 `messages.source` says where a line came from: `asr` (what the participant said),
 `opening`, `reply`, `cue` (the line after a mode switch), `filler` ("Hmm..."),
 `silence_prompt`, `summon` (lines spoken while summoning, `--interaction`), `system`.
+The experiment adds `intro`, `question`, `transition`, `skip`, `repeat_request`, `repeat`,
+`repeat_limit`, `closing` and `welcome_back`, and fills `sessions.condition` (`normal` /
+`golem`), `messages.question` (`Q1`...) and `messages.round` (0 = the question, 1..N = the
+answer number). These columns are empty outside the experiment.
 
 `messages.latency_ms` is set on `reply` lines only: the time from the end of the
 participant's speech until the robot starts to answer.
@@ -81,6 +90,7 @@ Open it with `sqlite3 conversations.db` or any SQLite viewer.
 ```python
 log = ConversationLog("conversations.db", participant_id="P07")
 await log.start_session(model, scenario, system_prompt)   # once per run
+# experiment: await log.start_session(..., condition="golem"); log_message(..., question="Q1", round=1)
 await log.log_message("robot", text, source="reply", mode="golem", emotion="warm", latency_ms=900)
 await log.log_event("silence", "prompt")
 await log.end_session()
@@ -90,8 +100,8 @@ log.close()
 - All writes happen on one worker thread, in the order they are called, so they never
   block the conversation loop. Awaiting a call waits until the row is written.
 - Writes before `start_session()` are ignored (messages and events need a session).
-- A `.db` from an older version is migrated automatically (`participant_id` and `t` are
-  added). Its old `visits`, `perception` and `transitions` tables are kept but no longer
+- A `.db` from an older version is migrated automatically (`participant_id`, `t`,
+  `condition`, `question` and `round` are added). Its old `visits`, `perception` and `transitions` tables are kept but no longer
   written. Starting a new file for a study is simpler.
 
 ## Test database

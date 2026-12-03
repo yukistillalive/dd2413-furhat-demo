@@ -9,7 +9,11 @@
     scenario/      Scenario Setting       - prompt -> WebSocket requests
     gui/           Golem behaviour layer  - face, gaze, LED, idle, tools, debug panel (--gui)
     interaction/   Interaction controller - visitor distance -> DORMANT/SUMMONING/AWAKE (--interaction)
+    experiment/    Experiment mode        - fixed-question interview, normal vs golem (--experiment)
     demos/         the original standalone examples
+
+Experiment:
+    python main.py --experiment normal|golem --participant P01 --log-db study.db
 """
 import argparse
 import asyncio
@@ -197,7 +201,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-vision", action="store_true", help="Run without the camera / vision module")
     parser.add_argument("--frame_interval", type=float, default=1.0, help="Seconds between camera frames sent to Gemini")
     parser.add_argument("--log-db", type=str, default=None, help="SQLite file for the text transcript (e.g. conversations.db)")
-    parser.add_argument("--participant", type=str, default=None, help="Participant ID for --log-db; asked in the console if omitted")
+    parser.add_argument("--participant", type=str, default=None,
+                        help="Participant ID for --log-db; asked in the console if omitted (required with --experiment)")
     parser.add_argument("--debug-ui", action="store_true", help="Stream camera and transcript to the debug-ui page on localhost")
     parser.add_argument("--debug-ui-port", type=int, default=DEFAULT_PORT, help=f"Port for --debug-ui (default {DEFAULT_PORT})")
     parser.add_argument("--gui", action="store_true", help="Enable the Golem behaviour layer and debug panel")
@@ -206,13 +211,40 @@ if __name__ == "__main__":
     parser.add_argument("--enter-distance", type=float, default=1.2, help="Metres: closer than this starts the conversation (--interaction)")
     parser.add_argument("--exit-distance", type=float, default=1.5, help="Metres: farther than this leaves the interaction zone (--interaction)")
     parser.add_argument("--debug", action="store_true", help="Print debug info from the modules")
+    parser.add_argument("--experiment", choices=("normal", "golem"), default=None,
+                        help="Experiment mode: fixed-question interview in this condition (turns on --gui and --interaction)")
+    parser.add_argument("--rounds", type=int, default=None, help="Answers per question in --experiment (default 3)")
     args = parser.parse_args()
-    if args.participant and not args.log_db:
+    if args.participant and not args.log_db and not args.experiment:
         parser.error("--participant needs --log-db")
+    if args.experiment:
+        for flag, value in (("--scenario", args.scenario), ("--prompt", args.prompt),
+                            ("--golem-face", args.golem_face), ("--no-vision", args.no_vision)):
+            if value:
+                parser.error(f"{flag} cannot be used with --experiment (both conditions are fixed)")
+        # No console question in the experiment: the ID is given on the command line.
+        if not args.log_db:
+            parser.error("--experiment needs --log-db, e.g. --log-db study.db")
+        if not args.participant:
+            parser.error("--experiment needs --participant, e.g. --participant P01")
+        from experiment import script
+        args.rounds = script.ROUNDS if args.rounds is None else args.rounds
+        from experiment.interview import validate_questions
+        try:
+            validate_questions(script.QUESTIONS, args.rounds)   # before connecting to the robot
+        except ValueError as e:
+            parser.error(str(e))
+        args.gui = args.interaction = True
+    elif args.rounds is not None:
+        parser.error("--rounds is only for --experiment")
     if args.interaction and not args.gui:
         parser.error("--interaction requires --gui")
     if args.interaction and args.no_vision:
         parser.error("--interaction needs the camera and user tracking; remove --no-vision")
     if args.interaction and not 0 < args.enter_distance < args.exit_distance:
         parser.error("--enter-distance must be positive and smaller than --exit-distance")
-    asyncio.run(main(args))
+    if args.experiment:
+        from experiment.app import run_experiment
+        asyncio.run(run_experiment(args))
+    else:
+        asyncio.run(main(args))
