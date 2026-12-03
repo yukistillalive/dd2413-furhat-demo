@@ -49,6 +49,7 @@ def interaction_config(condition: str) -> InteractionConfig:
     _check(condition)
     return InteractionConfig(
         summon=script.SUMMON[condition],
+        summon_lines=script.SUMMON_LINES,   # only spoken where summon is True (golem)
         opening_cue=None,          # no clothing line; the interview speaks the introduction
         rewake_after_rest=False,   # after the closing line only `next <ID>` wakes the robot
         dormant_led=dormant_led(condition),

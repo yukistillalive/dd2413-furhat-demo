@@ -27,6 +27,12 @@ INTRO = {
 # ---- 2. Summoning ritual (golem only): DORMANT -> SUMMONING lines in interaction/controller.py ----
 
 SUMMON = {"normal": False, "golem": True}
+# Golem only. Line 1 is said once the participant has stood 1.5 s in the far zone; line 2
+# 10 s later if they are still in the far zone. No first person ("I") and no "Golem".
+SUMMON_LINES = (
+    "Traveller... come closer.",
+    "Step nearer... and be heard.",
+)
 
 # ---- 3. LED: breathing colour per condition ----
 # blue_scale: the ring's blue is much stronger than a screen's, so blue is multiplied by

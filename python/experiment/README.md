@@ -24,8 +24,13 @@ Exactly three things (checked by `test_experiment.py`):
 | | normal | golem |
 |---|---|---|
 | Introduction, 1st sentence | "Hello. I'm a companion robot here listening to you. Let's talk about your recent life and feelings." | "Hello. I'm a mythical artificial being here listening to you. Tell me anything about your recent life and feelings." |
-| Waking up | no summoning: the far zone does nothing; walking into the interaction zone wakes the robot | the lab ritual: far zone ≥ 1.5 s → SUMMONING (half-open eyes, up to two summon lines) → interaction zone → awake |
+| Waking up | no summoning: the far zone does nothing; walking into the interaction zone wakes the robot | summoning ritual: far zone ≥ 1.5 s → SUMMONING (half-open eyes, up to two summon lines, below) → interaction zone → awake |
 | LED | white breathing light, dim white while asleep | purple breathing light, dim purple while asleep |
+
+**Summon lines (golem only).** "Traveller... come closer." when the participant has stood
+1.5 s in the far zone, then "Step nearer... and be heard." 10 s later if they are still in
+the far zone. They avoid the first person and the word "Golem". Change them in
+`SUMMON_LINES` in `script.py` (the lab demo keeps its own lines in `interaction/controller.py`).
 
 Everything else is the same: the robot's startup voice (not the golem male voice), the
 startup face, the expressions, the 2nd introduction sentence, the Gemini system prompt,
@@ -185,5 +190,5 @@ handle it according to your consent form.
 | `test_experiment.py` | offline tests (scripted participant, fake Gemini) |
 
 The lab code is reused through configuration: `InteractionConfig(summon=False,
-opening_cue=None, rewake_after_rest=False, dormant_led=...)` and the controller's
+summon_lines=..., opening_cue=None, rewake_after_rest=False, dormant_led=...)` and the controller's
 `can_wake` callback (`not conversation.finished`). Their defaults keep the lab demo as it was.

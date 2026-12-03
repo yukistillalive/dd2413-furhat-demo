@@ -74,6 +74,7 @@ interaction zone. `--interaction` needs `--gui` and the camera (no `--no-vision`
 | field / argument | default | experiment |
 |---|---|---|
 | `summon` | `True` | `False` in the normal condition: no SUMMONING, the far zone does nothing |
+| `summon_lines` | `SUMMON_LINES` (the two lab lines) | `script.SUMMON_LINES` (golem condition) |
 | `opening_cue` | the clothing cue | `None` (the interview speaks its own introduction) |
 | `fallback_greeting`, `return_line` | lab lines | unused by the interview |
 | `rewake_after_rest` | `True` | `False`: RESTING (after the closing line) never wakes by stepping back and returning |

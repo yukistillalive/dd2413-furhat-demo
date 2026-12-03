@@ -22,7 +22,8 @@ states and tells the behaviour layers what to do:
 
 Everything above is the default (InteractionConfig()). The experiment
 (experiment/) changes it through config and a can_wake callback only:
-summon=False skips SUMMONING (the far zone does nothing), rewake_after_rest=False
+summon=False skips SUMMONING (the far zone does nothing), summon_lines replaces
+the summon lines, rewake_after_rest=False
 keeps RESTING asleep, dormant_led sets the sleep light, and can_wake() returning
 False keeps the robot asleep whatever the visitor does (interview finished).
 
@@ -76,6 +77,8 @@ class InteractionConfig:
     # False: RESTING never wakes by stepping back and returning (only person_left -> DORMANT).
     rewake_after_rest: bool = True
     dormant_led: str = DORMANT_LED  # held while DORMANT, SUMMONING and RESTING
+    # Spoken in SUMMONING: line 1 when it starts, line 2 after summon_repeat_s (max_summons lines).
+    summon_lines: tuple[str, ...] = SUMMON_LINES
 
 
 @dataclass
@@ -330,7 +333,8 @@ class InteractionController:
             await self._act_summon_line(0)
 
     async def _act_summon_line(self, index: int):
-        line = SUMMON_LINES[index % len(SUMMON_LINES)]
+        lines = self.config.summon_lines
+        line = lines[index % len(lines)]
         self.log(f"Robot (summon): {line}")
         await self.furhat.request_speak_text(line, abort=True, wait=True)
         if self.store is not None:

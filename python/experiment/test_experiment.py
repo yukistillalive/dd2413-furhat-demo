@@ -312,10 +312,21 @@ class WakeTests(ExperimentRig):
         await self.build([], condition="golem")
         await self.far_for(3)
         self.assertEqual(self.controller.state, SUMMONING)
-        self.assertEqual(self.spoken(), [SUMMON_LINES[0]])
+        self.assertEqual(self.spoken(), [script.SUMMON_LINES[0]])
+        for _ in range(10):   # still in the far zone 10 s later: the second line
+            self.furhat.now += 1
+            await self.state("far")
+        self.assertEqual(self.spoken(), list(script.SUMMON_LINES[:2]))
         await self.state("interaction")
         await self.until(lambda: INTRO_G[1] in self.spoken())
-        self.assertEqual(self.spoken()[1:3], list(INTRO_G))
+        self.assertEqual(self.spoken()[2:4], list(INTRO_G))
+
+    def test_experiment_summon_lines(self):
+        self.assertNotEqual(script.SUMMON_LINES, SUMMON_LINES, "the experiment has its own lines")
+        for line in script.SUMMON_LINES:
+            for banned in ("Golem", " I ", "I'm", "I shall"):
+                self.assertNotIn(banned, line)
+        self.assertEqual(interaction_config("golem").summon_lines, script.SUMMON_LINES)
 
     async def test_no_wake_after_finish_until_next(self):
         await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
@@ -394,6 +405,7 @@ class ConditionTests(unittest.TestCase):
         self.assertTrue(config.rewake_after_rest)
         self.assertEqual(config.dormant_led, "#140802")
         self.assertIsNotNone(config.opening_cue)
+        self.assertEqual(config.summon_lines, SUMMON_LINES, "lab demo keeps its summon lines")
 
 
 class DatabaseTests(ExperimentRig):
