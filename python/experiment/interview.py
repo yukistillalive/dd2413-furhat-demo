@@ -5,8 +5,9 @@ Flow per participant (one controller session = from AWAKE until the robot sleeps
     introduction (2 fixed lines)            -- once per participant
     for each question:
         question (fixed line)
-        answer 1 .. rounds-1 -> Gemini: reflect + one gentle follow-up question
-        answer rounds        -> Gemini: one short thank-you, no question
+        answer k < rounds -> Gemini words one follow-up in the fixed direction followups[k-1]
+                             (short response to the answer + one open question)
+        answer rounds     -> no Gemini call; TRANSITION_LINE ("Okay.") and the next question
     closing line -> session ends -> on_rest("interview finished") -> controller RESTING
 
 A question is skipped ("That's completely fine. Let's move on.") when:
@@ -14,8 +15,8 @@ A question is skipped ("That's completely fine. Let's move on.") when:
     the participant stays silent (~15 s prompt, ~15 s more), or the experimenter types `skip`.
 Gemini's "concern" flag: one caring line, alert the experimenter, next question.
 
-Two fixed lines in a row (introduction, a thank-you or skip line before the next question,
-the closing) are separated by PAUSE_BETWEEN_LINES_S. An unexpected error in one round or
+Two fixed lines in a row (introduction, the transition or skip line before the next
+question) are separated by PAUSE_BETWEEN_LINES_S. An unexpected error in one round or
 one question is printed and logged as an "error" event; the interview goes on with the
 next round or question, so run() never stops the program.
 
@@ -38,6 +39,27 @@ from gui.expressions import perform
 from scenario.scenario_module import _json_object, parse_model_reply
 
 from . import script
+
+
+def validate_questions(questions, rounds: int):
+    """Every question needs an id, a text and exactly rounds - 1 follow-up directions."""
+    if rounds < 1:
+        raise ValueError("rounds must be at least 1")
+    seen = set()
+    for number, question in enumerate(questions, 1):
+        qid = question.get("id") or f"question {number}"
+        if not question.get("id") or not question.get("text") or "followups" not in question:
+            raise ValueError(f"{qid} in experiment/script.py QUESTIONS needs id, text and followups")
+        if not isinstance(question["followups"], (tuple, list)):
+            raise ValueError(f"{qid}: followups must be a tuple of strings, e.g. (\"how they felt\",)")
+        if qid in seen:
+            raise ValueError(f"{qid} appears twice in experiment/script.py QUESTIONS")
+        seen.add(qid)
+        count = len(question["followups"])
+        if count != rounds - 1:
+            raise ValueError(
+                f"{qid} has {count} followups, but rounds = {rounds} needs {rounds - 1} "
+                f"(one per answer except the last). Fix QUESTIONS in experiment/script.py or --rounds.")
 
 
 # ---- utterance classification ----
@@ -71,6 +93,7 @@ class InterviewReply:
     skip: bool = False
     concern: bool = False
     raw: str | None = None
+    fallback: bool = False   # a fixed line, not written by Gemini
 
 
 def _flag(value) -> bool:
@@ -112,10 +135,9 @@ def default_alert(text: str):
 class InterviewConversation(RealtimeConversation):
     def __init__(self, furhat, scenario, *, condition: str, participant: str,
                  rounds: int = script.ROUNDS, questions=script.QUESTIONS, alert=default_alert, **kwargs):
+        validate_questions(questions, rounds)   # fail at start-up, not in front of a participant
         kwargs.setdefault("wait_for_session", True)
         super().__init__(furhat, scenario, **kwargs)
-        if rounds < 1:
-            raise ValueError("rounds must be at least 1")
         self.condition = condition
         self.participant = participant
         self.rounds = rounds
@@ -127,6 +149,7 @@ class InterviewConversation(RealtimeConversation):
         self.reply_timeout_s = script.REPLY_TIMEOUT_S
         self.silence_s = script.SILENCE_S
         self.pause_s = script.PAUSE_BETWEEN_LINES_S
+        self.transition_line = script.TRANSITION_LINE
         self._just_spoke = False   # the robot's last action was speaking (no listen since)
         self._skip_requested = False
         self._ctx: dict = {}   # question / round written with every message
@@ -191,7 +214,7 @@ class InterviewConversation(RealtimeConversation):
     @property
     def question_id(self) -> str | None:
         if self.q_index < len(self.questions):
-            return self.questions[self.q_index][0]
+            return self.questions[self.q_index]["id"]
         return None
 
     def status(self) -> dict:
@@ -267,13 +290,19 @@ class InterviewConversation(RealtimeConversation):
             if not self._alive(session_id):
                 return
         while self.q_index < len(self.questions):
+            outcome = None
             try:
-                await self._ask_question(session_id)
+                outcome = await self._ask_question(session_id)
             except Exception as e:   # this question is lost; go on with the next one
-                await self._report_error(self.questions[self.q_index][0], e)
+                await self._report_error(self.questions[self.q_index]["id"], e)
             if not self._alive(session_id):
                 return   # left mid-question: it starts again from the question next time
             self.q_index += 1
+            if outcome == "answered" and self.transition_line and self.q_index < len(self.questions):
+                self._ctx = {}
+                await self._say_safely(self.transition_line, "transition", "transition")
+                if not self._alive(session_id):
+                    return
         self._ctx = {}
         await self._say_safely(script.CLOSING, "closing", "closing")
         if not self._alive(session_id):
@@ -289,8 +318,11 @@ class InterviewConversation(RealtimeConversation):
             except Exception as e:
                 await self._report_error("rest after closing", e)
 
-    async def _ask_question(self, session_id: int):
-        qid, question = self.questions[self.q_index]
+    async def _ask_question(self, session_id: int) -> str | None:
+        """Ask the current question. Returns how it ended: "answered" (all rounds), "skipped",
+        "concern", or None when the session ended in the middle."""
+        entry = self.questions[self.q_index]
+        qid, question, followups = entry["id"], entry["text"], tuple(entry["followups"])
         self.round = 0
         self._ctx = {"question": qid, "round": 0}
         self._skip_requested = False
@@ -299,13 +331,13 @@ class InterviewConversation(RealtimeConversation):
         answers = 0
         while answers < self.rounds:
             if not self._alive(session_id):
-                return
+                return None
             heard = await self._listen_turn(session_id, qid)
             if heard is None:
-                return
+                return None
             if isinstance(heard, Skipped):
                 await self._skip(qid, heard.reason)
-                return
+                return "skipped"
             answers += 1
             self.round = answers
             self._ctx = {"question": qid, "round": answers}
@@ -314,31 +346,37 @@ class InterviewConversation(RealtimeConversation):
             if is_skip_request(heard):
                 self._remember("user", heard)
                 await self._skip(qid, f"keyword: {heard}")
-                return
-            final = answers >= self.rounds
+                return "skipped"
+            if answers >= self.rounds:
+                self._remember("user", heard)   # last answer: no follow-up, no Gemini call
+                return "answered"
+            direction = followups[answers - 1]
             if self.gui:
                 await self.gui.idle.on_waiting_for_model()
             try:
-                reply = await self._model_turn(qid, question, heard, answers, final, session_id)
+                reply = await self._model_turn(qid, question, heard, answers, direction, session_id)
                 if not self._alive(session_id):
-                    return
+                    return None
                 self._remember("user", heard)
                 if self._skip_requested:
                     await self._skip(qid, "experimenter")
-                    return
+                    return "skipped"
                 if reply.concern:
                     await self._concern(qid, heard, reply)
-                    return
+                    return "concern"
                 if reply.skip:
                     await self._skip(qid, "model")
-                    return
+                    return "skipped"
                 await self._show_emotion(reply)
+                if not reply.fallback:
+                    await self._log_event("followup", f"{qid} followup {answers}: {direction}")
                 await self._say(reply.say, "reply")
             except Exception as e:   # this round is lost; go on with the next answer
                 await self._report_error(f"{qid} round {answers}", e)
             finally:
                 if self.gui:
                     await self.gui.idle.on_reply_done()
+        return "answered"   # not reached: the last answer returns above
 
     async def _listen_turn(self, session_id: int, qid: str):
         """One answer: the text, Skipped(...), or None when the session ended."""
@@ -380,10 +418,10 @@ class InterviewConversation(RealtimeConversation):
             else:
                 return Skipped("silence")
 
-    async def _model_turn(self, qid: str, question: str, answer: str, round_: int, final: bool,
+    async def _model_turn(self, qid: str, question: str, answer: str, round_: int, direction: str,
                           session_id: int) -> InterviewReply:
-        template = script.TURN_FINAL if final else script.TURN_FOLLOWUP
-        instruction = template.format(question=question, answer=answer, round=round_, rounds=self.rounds)
+        """Gemini words one follow-up in the given direction (or sets skip / concern)."""
+        instruction = script.TURN_FOLLOWUP.format(question=question, answer=answer, direction=direction)
         contents = _merge_roles(self.history + [types.Content(role="user", parts=[types.Part(text=instruction)])])
         self._filler_started = False
         filler = asyncio.create_task(self._filler_after_delay(session_id))
@@ -405,10 +443,9 @@ class InterviewConversation(RealtimeConversation):
             return reply
         if problem is None:
             problem = "no reply" if not raw or raw == REPAIR_LINE else "unusable reply"
-        line = script.FALLBACK_THANKS if final else script.FALLBACK_FOLLOWUP
         print(f"[experiment] Gemini {problem}: using fallback line")
         await self._log_event("fallback", f"{qid} round {round_}: {problem}")
-        return InterviewReply(line, "neutral", raw=raw or None)
+        return InterviewReply(script.FALLBACK_FOLLOWUP, "neutral", raw=raw or None, fallback=True)
 
     async def _show_emotion(self, reply: InterviewReply):
         self._pending_reply = {"emotion": reply.emotion, "raw_text": reply.raw}   # logged by _speak()

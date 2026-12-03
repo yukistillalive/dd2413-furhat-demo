@@ -52,32 +52,47 @@ DORMANT_LED_MAX = 20
 
 # ---- Interview (identical for both conditions) ----
 
+# Each question has fixed follow-up DIRECTIONS. After answer k the robot asks one follow-up
+# in direction followups[k-1]; Gemini only words it naturally (see TURN_FOLLOWUP). After the
+# last answer there is no follow-up and no Gemini call: TRANSITION_LINE, then the next question.
+# Every question needs exactly ROUNDS - 1 followups (checked at start-up).
 QUESTIONS = (
-    ("Q1", "What's something you did recently that you remember particularly well? "
-           "Could you briefly describe what happened?"),
-    ("Q2", "What do you usually do in your spare time? Why?"),
-    ("Q3", "Is there something you've been feeling worried or uncertain about recently? "
-           "If you feel comfortable sharing, how has it affected you?"),
+    dict(id="Q1",
+         text="What's something you did recently that you remember particularly well? "
+              "Could you briefly describe what happened?",
+         followups=("how they felt during it",
+                    "why this moment stayed with them or what it meant to them")),
+    dict(id="Q2",
+         text="What do you usually do in your spare time? Why?",
+         followups=("how doing it makes them feel",
+                    "how they got into it, or what they enjoy most about it")),
+    dict(id="Q3",
+         text="Is there something you've been feeling worried or uncertain about recently? "
+              "If you feel comfortable sharing, how has it affected you?",
+         followups=("how they feel when they think about it",
+                    "what helps them, or what they hope for, about it")),
 )
-# Answers per question: after each answer but the last, Gemini reflects and asks one
-# follow-up; after the last one it only thanks the participant. --rounds overrides this.
+# Answers per question (= follow-ups + 1). --rounds overrides this.
 ROUNDS = 3
 
+# Said between two questions after the last answer ("" = go straight to the next question).
+# Not after a skip or a concern line, and not before the closing.
+TRANSITION_LINE = "Okay."
+# The only thank-you of the interview.
 CLOSING = "Thank you for sharing your thoughts. This concludes our conversation."
 WELCOME_BACK = "Welcome back. Let's continue."   # participant left mid-interview and came back
 SKIP_LINE = "That's completely fine. Let's move on."
 SILENCE_PROMPT = "Take your time. If you'd rather not answer, you can just say skip."
 FILLER_LINE = "Hmm..."                           # Gemini slower than FILLER_DELAY_S
 FILLER_DELAY_S = 3.0
-# Gemini failed, timed out or returned nothing usable:
-FALLBACK_FOLLOWUP = "Could you tell me a little more about that?"   # after answers 1..rounds-1
-FALLBACK_THANKS = "Thank you for sharing that."                     # after the last answer
+# Gemini failed, timed out or returned nothing usable (instead of a follow-up):
+FALLBACK_FOLLOWUP = "Could you tell me a little more about that?"
 CONCERN_FALLBACK = "Thank you for telling me. I'm sorry that it has been so hard."
 REPLY_TIMEOUT_S = 10.0   # longer than this -> fallback line
 
 # ---- Pace ----
 # Pause between two fixed lines in a row: introduction 1 -> 2, introduction -> first question,
-# Gemini's thank-you or the skip line -> next question, -> closing line.
+# TRANSITION_LINE or the skip line -> next question.
 PAUSE_BETWEEN_LINES_S = 1.0
 
 # ---- Silence (per answer) ----
@@ -131,7 +146,8 @@ REPLY_FORMAT = (
     "emotion is how your face looks while you speak and is never spoken; allowed values: "
     "{emotions}. "
     "skip is true only if the participant makes clear they do not want to answer this "
-    "question; then say may be empty. "
+    "question, or that they have nothing to say about it (for example \"No, not really\"); "
+    "then say may be empty. "
     "concern is true only if the participant mentions serious distress, a crisis, or "
     "harming themselves or someone else; then say is one short caring sentence with no "
     "question and no advice."
@@ -139,12 +155,13 @@ REPLY_FORMAT = (
 # The turn instruction is sent with the request but never stored in the history.
 TURN_FOLLOWUP = (
     'Interview question: "{question}"\n'
-    'The participant\'s answer ({round} of {rounds}): "{answer}"\n'
-    "In say: first briefly reflect or acknowledge what they said in one short sentence, "
-    "then ask one gentle follow-up question about the same topic."
-)
-TURN_FINAL = (
-    'Interview question: "{question}"\n'
-    'The participant\'s last answer to it: "{answer}"\n'
-    "In say: one short sentence thanking them for sharing. Do not ask any question."
+    'The participant just answered: "{answer}"\n'
+    "Follow-up direction for this turn: ask about {direction}.\n"
+    "In say: first one very short sentence that naturally responds to what they said "
+    "(no judgement, do not say thank you), then ONE open question in the follow-up "
+    "direction. Ask only one question. At most 25 English words in total.\n"
+    "Rules: the follow-up must not be more private or more emotional than what they "
+    "said themselves. Do not dig into things they only mentioned in passing. "
+    "If they indicate they have nothing to say about this question (for example "
+    "\"No, not really\"), do not ask a follow-up: set skip to true."
 )

@@ -196,8 +196,11 @@ if __name__ == "__main__":
             parser.error("--experiment needs --participant, e.g. --participant P01")
         from experiment import script
         args.rounds = script.ROUNDS if args.rounds is None else args.rounds
-        if args.rounds < 1:
-            parser.error("--rounds must be at least 1")
+        from experiment.interview import validate_questions
+        try:
+            validate_questions(script.QUESTIONS, args.rounds)   # before connecting to the robot
+        except ValueError as e:
+            parser.error(str(e))
         args.gui = args.interaction = True
     elif args.participant or args.rounds is not None:
         parser.error("--participant and --rounds are only for --experiment")

@@ -23,14 +23,15 @@ from store import ConversationLog
 from experiment import script
 from experiment.app import Experiment
 from experiment.conditions import ExperimentScenarioManager, interaction_config, make_scenario
-from experiment.interview import InterviewConversation, is_skip_request
+from experiment.interview import InterviewConversation, is_skip_request, validate_questions
 
 SILENCE = ("", script.NO_SPEECH_TIMEOUT_S)
 # empty listens until the silence prompt (and again until the skip): SILENCE_S rounded up to 5 s
 SILENT_LISTENS = math.ceil(script.SILENCE_S / script.NO_SPEECH_TIMEOUT_S)
 FOLLOW = "That sounds like it mattered to you. What made it stand out?"
-THANKS = "Thank you for telling me about that."
-Q1, Q2, Q3 = (text for _, text in script.QUESTIONS)
+Q1, Q2, Q3 = (q["text"] for q in script.QUESTIONS)
+FOLLOWUPS = {q["id"]: q["followups"] for q in script.QUESTIONS}
+OKAY = script.TRANSITION_LINE
 INTRO_N = script.INTRO["normal"]
 INTRO_G = script.INTRO["golem"]
 
@@ -42,6 +43,15 @@ def reply(say, emotion="warm", skip=False, concern=False):
 
 def answers(n, text="I went hiking with my friends last weekend."):
     return [(f"{text} ({i + 1})", 2.0) for i in range(n)]
+
+
+def questions(*followup_counts):
+    """The real question texts with made-up follow-up directions: questions(1, 1) -> 2 questions
+    with one follow-up each (for rounds=2)."""
+    texts = (Q1, Q2, Q3)
+    return tuple(dict(id=f"Q{i + 1}", text=texts[i],
+                      followups=tuple(f"direction {i + 1}.{k + 1}" for k in range(n)))
+                 for i, n in enumerate(followup_counts))
 
 
 class CapturingFurhat(ScriptedFurhat):
@@ -86,7 +96,7 @@ class ExperimentRig(unittest.IsolatedAsyncioTestCase):
             await original_log_event(type_, detail)
         self.conv._log_event = capture
         self.prompts = []
-        self.model = []   # queued raw replies / exceptions / ("slow", seconds); empty -> FOLLOW or THANKS
+        self.model = []   # queued raw replies / exceptions / ("slow", seconds); empty -> FOLLOW
 
         async def fake_generate(contents, remember, use_json=True):
             self.prompts.append(contents)
@@ -98,8 +108,7 @@ class ExperimentRig(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(item[1])
                     return reply(FOLLOW)
                 return item
-            final = "Do not ask any question" in contents[-1].parts[-1].text
-            return reply(THANKS if final else FOLLOW)
+            return reply(FOLLOW)
 
         self.conv._generate = fake_generate
         self.controller = InteractionController(
@@ -156,44 +165,79 @@ class InterviewFlowTests(ExperimentRig):
         await self.build(answers(9))
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        per_question = [FOLLOW, FOLLOW, THANKS]
-        expected = [*INTRO_N, Q1, *per_question, Q2, *per_question, Q3, *per_question, script.CLOSING]
+        expected = [*INTRO_N, Q1, FOLLOW, FOLLOW, OKAY, Q2, FOLLOW, FOLLOW, OKAY, Q3, FOLLOW, FOLLOW,
+                    script.CLOSING]
         self.assertEqual(self.spoken(), expected)
+        self.assertEqual(len(self.prompts), 6, "two Gemini calls per question, none after the last answer")
         await self.until(lambda: self.controller.state == RESTING)
         await asyncio.sleep(0.05)
         self.assertFalse(self.gui.golem.awake, "closing line -> sleep()")
         self.assertFalse(self.conv.session_active)
 
-    async def test_rounds_setting(self):
-        await self.build(answers(3), rounds=1)
+    async def test_followup_directions_and_no_call_after_the_last_answer(self):
+        await self.build(answers(3), questions=script.QUESTIONS[:1])
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken(), [*INTRO_N, Q1, THANKS, Q2, THANKS, Q3, THANKS, script.CLOSING])
-        for contents in self.prompts:
-            self.assertIn("Do not ask any question", contents[-1].parts[-1].text, "rounds=1: every answer is the last")
+        self.assertEqual(len(self.prompts), 2)
+        first, second = (p[-1].parts[-1].text for p in self.prompts)
+        self.assertIn(FOLLOWUPS["Q1"][0], first)
+        self.assertNotIn(FOLLOWUPS["Q1"][1], first)
+        self.assertIn(FOLLOWUPS["Q1"][1], second)
+        self.assertIn(answers(3)[0][0], first, "the instruction carries this round's answer")
+        self.assertIn(answers(3)[1][0], second)
+        self.assertFalse(any(answers(3)[2][0] in p[-1].parts[-1].text for p in self.prompts),
+                         "the last answer is never sent to Gemini")
+        self.assertEqual(self.events("followup"), [f"Q1 followup 1: {FOLLOWUPS['Q1'][0]}",
+                                                   f"Q1 followup 2: {FOLLOWUPS['Q1'][1]}"])
+        self.assertNotIn("Thank", " ".join(self.spoken()[:-1]), "the only thank-you is the closing line")
+
+    async def test_rounds_setting(self):
+        await self.build(answers(3), rounds=1, questions=questions(0, 0, 0))
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, OKAY, Q2, OKAY, Q3, script.CLOSING])
+        self.assertEqual(self.prompts, [], "rounds=1: no follow-ups, no Gemini at all")
 
     async def test_two_rounds(self):
-        await self.build(answers(2), rounds=2, questions=script.QUESTIONS[:1])
+        await self.build(answers(2), rounds=2, questions=questions(1))
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, THANKS, script.CLOSING])
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, script.CLOSING])
+        self.assertIn("direction 1.1", self.prompts[0][-1].parts[-1].text)
+
+    async def test_no_transition_line_when_empty(self):
+        await self.build(answers(2), rounds=1, questions=questions(0, 0))
+        self.conv.transition_line = ""
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, Q2, script.CLOSING])
+
+    def test_followup_count_must_match_rounds(self):
+        validate_questions(script.QUESTIONS, script.ROUNDS)   # the real script is consistent
+        with self.assertRaisesRegex(ValueError, "Q2 has 1 followups"):
+            validate_questions(questions(2, 1), 3)
+        with self.assertRaisesRegex(ValueError, "Q1"):
+            InterviewConversation(None, None, condition="normal", participant="P01", rounds=2,
+                                  questions=script.QUESTIONS, api_key="offline-test")
 
     async def test_instruction_is_sent_but_not_stored(self):
-        await self.build(answers(2), rounds=2, questions=script.QUESTIONS[:1])
+        await self.build(answers(3), questions=script.QUESTIONS[:1])
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
         last = self.prompts[-1][-1].parts[-1].text
         self.assertIn(Q1, last, "the instruction carries the current question")
         self.assertIn("(2)", last, "... and the participant's answer")
+        self.assertIn("25 English words", last)
         history = [p.text for c in self.conv.history for p in c.parts]
         self.assertFalse(any("Interview question" in t for t in history), "no instructions in the history")
-        self.assertIn(answers(2)[0][0], history)
+        self.assertIn(answers(3)[0][0], history)
+        self.assertIn(answers(3)[2][0], history, "the last answer is kept too")
         self.assertIn(FOLLOW, history)
         roles = [c.role for c in self.prompts[-1]]
         self.assertTrue(all(a != b for a, b in zip(roles, roles[1:])), "same-role neighbours are merged")
 
     async def test_listen_settings(self):
-        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        await self.build(answers(1), rounds=1, questions=questions(0))
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
         self.assertEqual(self.furhat.listen_kwargs["end_speech_timeout"], 2.5)
@@ -228,6 +272,16 @@ class SkipTests(ExperimentRig):
         await self.until(lambda: Q2 in self.spoken())
         self.assertEqual(self.spoken()[-3:], [Q1, script.SKIP_LINE, Q2])
         self.assertEqual(self.events("skip"), ["Q1: model"])
+
+    async def test_nothing_to_say_is_skipped_by_the_model(self):
+        await self.build([("No, not really.", 2.0)], questions=script.QUESTIONS[2:3])
+        self.model = [reply("", skip=True)]
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken()[-3:], [Q3, script.SKIP_LINE, script.CLOSING])
+        self.assertIn("No, not really", self.prompts[0][-1].parts[-1].text)
+        self.assertIn("set skip to true", self.prompts[0][-1].parts[-1].text)
+        self.assertEqual(self.events("skip"), ["Q3: model"])
 
     async def test_silence_prompt_then_skip(self):
         await self.run_until_q2([SILENCE] * (2 * SILENT_LISTENS))
@@ -297,7 +351,7 @@ class RobustnessTests(ExperimentRig):
         self.conv._model_turn = broken_once
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, THANKS, script.CLOSING],
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, script.CLOSING],
                          "round 1 is lost, rounds 2 and 3 go on")
         self.assertEqual(self.events("error"), ["Q1 round 1: RuntimeError: simulated bug"])
         self.assertFalse(self.task.done())
@@ -314,7 +368,8 @@ class RobustnessTests(ExperimentRig):
         self.conv._listen_turn = broken_once
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken(), [*INTRO_N, Q1, Q2, FOLLOW, FOLLOW, THANKS, script.CLOSING])
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, Q2, FOLLOW, FOLLOW, script.CLOSING],
+                         "Q1 is lost (no transition line), Q2 goes on")
         self.assertEqual(self.events("error"), ["Q1: RuntimeError: listen broke"])
 
     async def test_short_tracking_loss_keeps_the_interview(self):
@@ -334,7 +389,7 @@ class RobustnessTests(ExperimentRig):
 
 class PaceTests(ExperimentRig):
     async def test_pause_between_fixed_lines_only(self):
-        await self.build(answers(2), rounds=1, questions=script.QUESTIONS[:2])
+        await self.build(answers(2), rounds=1, questions=questions(0, 0))
         self.conv.pause_s = 0.3
         times = []
         speak = self.furhat.request_speak_text
@@ -346,23 +401,29 @@ class PaceTests(ExperimentRig):
         await self.walk_in()
         await self.until(lambda: self.conv.finished, timeout=5)
         gaps = {text: round(t - prev, 2) for (prev, _), (t, text) in zip(times, times[1:])}
-        for text in (INTRO_N[1], Q1, Q2, script.CLOSING):   # fixed line after a fixed line
+        self.assertEqual([t for _, t in times], [*INTRO_N, Q1, OKAY, Q2, script.CLOSING])
+        for text in (INTRO_N[1], Q1, Q2):   # a fixed line right after a fixed line
             self.assertGreaterEqual(gaps[text], 0.3, text)
-        self.assertLess(gaps[THANKS], 0.3, "a reply right after the answer has no extra pause")
+        for text in (OKAY, script.CLOSING):   # right after the participant's answer
+            self.assertLess(gaps[text], 0.3, text)
 
 
 class GeminiFallbackTests(ExperimentRig):
     async def test_error_timeout_and_empty_use_fixed_lines(self):
-        await self.build(answers(3), questions=script.QUESTIONS[:1])
+        await self.build(answers(6), questions=script.QUESTIONS[:2])
         self.conv.reply_timeout_s = 0.1
         self.model = [RuntimeError("boom"), ("slow", 1.0), ""]   # error, timeout, empty (API error)
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken(), [*INTRO_N, Q1, script.FALLBACK_FOLLOWUP, script.FALLBACK_FOLLOWUP,
-                                         script.FALLBACK_THANKS, script.CLOSING])
+        fallback = script.FALLBACK_FOLLOWUP
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, fallback, fallback, OKAY, Q2, fallback, FOLLOW,
+                                         script.CLOSING])
+        self.assertEqual(len(self.events("fallback")), 3)
+        self.assertEqual(self.events("followup"), [f"Q2 followup 2: {FOLLOWUPS['Q2'][1]}"],
+                         "followup events only for lines Gemini wrote")
 
     async def test_filler_while_waiting(self):
-        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        await self.build(answers(2), rounds=2, questions=questions(1))
         self.conv.filler_delay_s = 0.05
         self.model = [("slow", 0.2)]
         await self.walk_in()
@@ -416,7 +477,7 @@ class WakeTests(ExperimentRig):
         self.assertEqual(interaction_config("golem").summon_lines, script.SUMMON_LINES)
 
     async def test_no_wake_after_finish_until_next(self):
-        await self.build(answers(1), rounds=1, questions=script.QUESTIONS[:1])
+        await self.build(answers(1), rounds=1, questions=questions(0))
         await self.walk_in()
         await self.until(lambda: self.controller.state == RESTING)
         said = len(self.spoken())
@@ -440,7 +501,7 @@ class WakeTests(ExperimentRig):
         await self.state("none", "person_left", user="u2")
         await self.state("interaction", "person_entered", user="u3")
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken()[said:], [*INTRO_N, Q1, THANKS, script.CLOSING])
+        self.assertEqual(self.spoken()[said:], [*INTRO_N, Q1, script.CLOSING])
         self.assertEqual(self.conv.participant, "P02")
 
     async def test_left_mid_interview_resumes_current_question(self):
@@ -457,7 +518,7 @@ class WakeTests(ExperimentRig):
         self.furhat.script = answers(3)
         await self.state("interaction", "person_entered", user="u2")
         await self.until(lambda: Q2 in self.spoken()[said:])
-        self.assertEqual(self.spoken()[said:said + 5], [script.WELCOME_BACK, Q1, FOLLOW, FOLLOW, THANKS],
+        self.assertEqual(self.spoken()[said:said + 6], [script.WELCOME_BACK, Q1, FOLLOW, FOLLOW, OKAY, Q2],
                          "no introduction again; the current question starts over")
         self.assertNotIn(INTRO_N[0], self.spoken()[said:])
 
@@ -500,7 +561,7 @@ class ConditionTests(unittest.TestCase):
 class DatabaseTests(ExperimentRig):
     async def test_participant_question_and_round_are_logged(self):
         path = os.path.join(tempfile.mkdtemp(), "study.db")
-        await self.build(answers(2) + [("skip", 1.0)], rounds=2, questions=script.QUESTIONS[:2], db=path)
+        await self.build(answers(2) + [("skip", 1.0)], rounds=2, questions=questions(1, 1), db=path)
         self.model = [reply("", skip=False)]   # first reply unusable -> fallback event
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
@@ -521,7 +582,8 @@ class DatabaseTests(ExperimentRig):
             ("robot", "intro", None, None), ("robot", "intro", None, None),
             ("robot", "question", "Q1", 0),
             ("user", "asr", "Q1", 1), ("robot", "reply", "Q1", 1),
-            ("user", "asr", "Q1", 2), ("robot", "reply", "Q1", 2),
+            ("user", "asr", "Q1", 2),
+            ("robot", "transition", None, None),
             ("robot", "question", "Q2", 0),
             ("user", "asr", "Q2", 1), ("robot", "skip", "Q2", 1),
             ("robot", "closing", None, None),
