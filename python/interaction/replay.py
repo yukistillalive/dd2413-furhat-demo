@@ -276,8 +276,12 @@ EXPECTED = {
 
 # ---- replay ----
 
-async def replay(name, samples, enter=1.2, exit_=1.5, out=print, error_window=None, rest_after=None):
-    """Feed samples through tracker + controller. Returns a result dict."""
+async def replay(name, samples, enter=1.2, exit_=1.5, out=print, error_window=None, rest_after=None,
+                 store=None):
+    """Feed samples through tracker + controller. Returns a result dict.
+
+    store: optional ConversationLog the controller writes visits/transitions to (None = no log).
+    """
     clock = SimClock()
     furhat = FakeFurhat(clock, out)
     conversation = FakeConversation(clock, out, rest_after=rest_after)
