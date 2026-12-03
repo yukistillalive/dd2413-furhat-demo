@@ -11,8 +11,13 @@ Flow per participant (one controller session = from AWAKE until the robot sleeps
 
 A question is skipped ("That's completely fine. Let's move on.") when:
     the answer is short and is a skip request (is_skip_request), Gemini sets "skip",
-    the participant stays silent (~10 s prompt, ~10 s more), or the experimenter types `skip`.
+    the participant stays silent (~15 s prompt, ~15 s more), or the experimenter types `skip`.
 Gemini's "concern" flag: one caring line, alert the experimenter, next question.
+
+Two fixed lines in a row (introduction, a thank-you or skip line before the next question,
+the closing) are separated by PAUSE_BETWEEN_LINES_S. An unexpected error in one round or
+one question is printed and logged as an "error" event; the interview goes on with the
+next round or question, so run() never stops the program.
 
 The participant left mid-interview and the robot went DORMANT: the next session says
 "Welcome back. Let's continue." and asks the current question again from its start.
@@ -23,6 +28,7 @@ turn instruction that is never stored. Every text lives in experiment/script.py.
 import asyncio
 import re
 import time
+import traceback
 from dataclasses import dataclass
 
 from google.genai import types
@@ -120,6 +126,8 @@ class InterviewConversation(RealtimeConversation):
         self.end_speech_timeout = script.END_SPEECH_TIMEOUT_S
         self.reply_timeout_s = script.REPLY_TIMEOUT_S
         self.silence_s = script.SILENCE_S
+        self.pause_s = script.PAUSE_BETWEEN_LINES_S
+        self._just_spoke = False   # the robot's last action was speaking (no listen since)
         self._skip_requested = False
         self._ctx: dict = {}   # question / round written with every message
         self._reset_interview()
@@ -146,6 +154,7 @@ class InterviewConversation(RealtimeConversation):
         self._silent_since = None
         self._silence_stage = 0
         self._skip_requested = False
+        self._just_spoke = False
         if self.gui:
             self.gui.idle.mode = "listening"
         self._session_wake.set()
@@ -199,7 +208,10 @@ class InterviewConversation(RealtimeConversation):
                                          self.scenario.instruction_text(),
                                          participant=self.participant, condition=self.condition)
         try:
-            await self.furhat.request_listen_config(languages=["en-US"], phrases=self.listen_phrases())
+            try:
+                await self.furhat.request_listen_config(languages=["en-US"], phrases=self.listen_phrases())
+            except Exception as e:
+                await self._report_error("listen config", e)
             while not self.stop_event.is_set():
                 if not self._session_active:
                     await self._set_state("idle")
@@ -207,7 +219,10 @@ class InterviewConversation(RealtimeConversation):
                     await self._wait_for_session_change()
                     continue
                 session_id = self._session_id
-                await self._interview(session_id)
+                try:
+                    await self._interview(session_id)
+                except Exception as e:   # last resort; rounds and questions catch their own errors
+                    await self._report_error("interview", e)
                 if self._in_session(session_id) and not self.stop_event.is_set():
                     await self.end_session()   # never spin on a session that has nothing left to do
         finally:
@@ -218,30 +233,49 @@ class InterviewConversation(RealtimeConversation):
     def _alive(self, session_id: int) -> bool:
         return self._in_session(session_id) and not self.stop_event.is_set()
 
+    async def _report_error(self, where: str, error: Exception):
+        """Print and log an unexpected error; the caller carries on with the interview."""
+        detail = f"{where}: {type(error).__name__}: {error}"
+        print(f"[experiment] ERROR in {detail} (the interview continues)", flush=True)
+        traceback.print_exception(error)
+        try:
+            await self._log_event("error", detail)
+        except Exception:
+            pass
+
+    async def _say_safely(self, text: str, source: str, where: str):
+        try:
+            await self._say(text, source)
+        except Exception as e:
+            await self._report_error(where, e)
+
     async def _interview(self, session_id: int):
         if self.finished:
             return
         if not self.intro_done:
             self._ctx = {}
             await self._log_event("session", f"start {self.participant} ({self.condition})")
-            for line in script.INTRO[self.condition]:
-                await self._say(line, "intro")
+            for number, line in enumerate(script.INTRO[self.condition], 1):
+                await self._say_safely(line, "intro", f"introduction line {number}")
                 if not self._alive(session_id):
                     return
             self.intro_done = True
         else:
             self._ctx = {}
             await self._log_event("session", "welcome back")
-            await self._say(script.WELCOME_BACK, "welcome_back")
+            await self._say_safely(script.WELCOME_BACK, "welcome_back", "welcome back")
             if not self._alive(session_id):
                 return
         while self.q_index < len(self.questions):
-            await self._ask_question(session_id)
+            try:
+                await self._ask_question(session_id)
+            except Exception as e:   # this question is lost; go on with the next one
+                await self._report_error(self.questions[self.q_index][0], e)
             if not self._alive(session_id):
                 return   # left mid-question: it starts again from the question next time
             self.q_index += 1
         self._ctx = {}
-        await self._say(script.CLOSING, "closing")
+        await self._say_safely(script.CLOSING, "closing", "closing")
         if not self._alive(session_id):
             return
         self.finished = True
@@ -250,7 +284,10 @@ class InterviewConversation(RealtimeConversation):
         print(f"[experiment] {self.participant}: interview finished. Type `next <ID>` for the next participant.")
         await self.end_session()
         if self.on_rest:
-            self.on_rest("interview finished")
+            try:
+                self.on_rest("interview finished")
+            except Exception as e:
+                await self._report_error("rest after closing", e)
 
     async def _ask_question(self, session_id: int):
         qid, question = self.questions[self.q_index]
@@ -297,6 +334,8 @@ class InterviewConversation(RealtimeConversation):
                     return
                 await self._show_emotion(reply)
                 await self._say(reply.say, "reply")
+            except Exception as e:   # this round is lost; go on with the next answer
+                await self._report_error(f"{qid} round {answers}", e)
             finally:
                 if self.gui:
                     await self.gui.idle.on_reply_done()
@@ -312,6 +351,7 @@ class InterviewConversation(RealtimeConversation):
                 return Skipped("experimenter")
             if self._silent_since is None:
                 self._silent_since = self.clock()
+            self._just_spoke = False
             heard = (await self._listen_once()).strip()
             if not self._alive(session_id):
                 return None
@@ -325,6 +365,11 @@ class InterviewConversation(RealtimeConversation):
                 return heard
             if heard or not self._visitor_close:
                 self._silent_since = None   # a sound, or nobody in front of the robot: not silence
+                continue
+            if self._silent_since is None:
+                # Reset during the listen (set_visitor_close(True) after the tracking was lost
+                # and found again): count the silence from now.
+                self._silent_since = self.clock()
                 continue
             if self.clock() - self._silent_since < self.silence_s:
                 continue
@@ -390,9 +435,17 @@ class InterviewConversation(RealtimeConversation):
     # ---- speaking, history, log ----
 
     async def _say(self, text: str, source: str):
-        """Speak a line and keep it in the history (only what is actually said goes there)."""
+        """Speak a line and keep it in the history (only what is actually said goes there).
+
+        Directly after another line (no listening in between) wait pause_s first.
+        """
+        if self._just_spoke and self.pause_s > 0:
+            await asyncio.sleep(self.pause_s)
+            if not self._session_active or self.stop_event.is_set():
+                return   # the session ended during the pause: say nothing
         await self._speak(text, source=source)
         self._remember("model", text)
+        self._just_spoke = True
 
     def _remember(self, role: str, text: str):
         self.history.append(types.Content(role=role, parts=[types.Part(text=text)]))

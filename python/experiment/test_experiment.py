@@ -8,6 +8,7 @@ next scripted answer and moves a fake clock) and Gemini (fake _generate).
 """
 import asyncio
 import dataclasses
+import math
 import os
 import sqlite3
 import tempfile
@@ -25,6 +26,8 @@ from experiment.conditions import ExperimentScenarioManager, interaction_config,
 from experiment.interview import InterviewConversation, is_skip_request
 
 SILENCE = ("", script.NO_SPEECH_TIMEOUT_S)
+# empty listens until the silence prompt (and again until the skip): SILENCE_S rounded up to 5 s
+SILENT_LISTENS = math.ceil(script.SILENCE_S / script.NO_SPEECH_TIMEOUT_S)
 FOLLOW = "That sounds like it mattered to you. What made it stand out?"
 THANKS = "Thank you for telling me about that."
 Q1, Q2, Q3 = (text for _, text in script.QUESTIONS)
@@ -74,6 +77,14 @@ class ExperimentRig(unittest.IsolatedAsyncioTestCase):
                                           gui=self.gui, log=self.log, alert=self.alerts.append)
         self.conv.clock = lambda: self.furhat.now
         self.conv.filler_delay_s = 5.0   # no filler unless a test wants one
+        self.conv.pause_s = 0.0          # no pauses between lines unless a test wants them
+        self.logged_events = []
+        original_log_event = self.conv._log_event
+
+        async def capture(type_, detail=""):
+            self.logged_events.append((type_, detail))
+            await original_log_event(type_, detail)
+        self.conv._log_event = capture
         self.prompts = []
         self.model = []   # queued raw replies / exceptions / ("slow", seconds); empty -> FOLLOW or THANKS
 
@@ -136,6 +147,9 @@ class ExperimentRig(unittest.IsolatedAsyncioTestCase):
     def spoken(self):
         return [kw["text"] for _, call, kw in self.furhat.calls if call == "speak"]
 
+    def events(self, kind):
+        return [d for t, d in self.logged_events if t == kind]
+
 
 class InterviewFlowTests(ExperimentRig):
     async def test_full_run_speaking_order(self):
@@ -194,21 +208,6 @@ class SkipTests(ExperimentRig):
         await self.walk_in()
         await self.until(lambda: Q2 in self.spoken())
 
-    def events(self, kind):
-        return [d for t, d in self.logged_events if t == kind]
-
-    async def asyncSetUp(self):
-        self.logged_events = []
-
-    async def build(self, *a, **kw):
-        await super().build(*a, **kw)
-        original = self.conv._log_event
-
-        async def capture(type_, detail=""):
-            self.logged_events.append((type_, detail))
-            await original(type_, detail)
-        self.conv._log_event = capture
-
     async def test_short_skip_word(self):
         await self.run_until_q2([("Um, can we skip this one please?", 2.0)])
         self.assertEqual(self.spoken()[-3:], [Q1, script.SKIP_LINE, Q2])
@@ -231,12 +230,12 @@ class SkipTests(ExperimentRig):
         self.assertEqual(self.events("skip"), ["Q1: model"])
 
     async def test_silence_prompt_then_skip(self):
-        await self.run_until_q2([SILENCE] * 4)
+        await self.run_until_q2([SILENCE] * (2 * SILENT_LISTENS))
         self.assertEqual(self.spoken()[-4:], [Q1, script.SILENCE_PROMPT, script.SKIP_LINE, Q2])
         self.assertEqual(self.events("skip"), ["Q1: silence"])
 
     async def test_answer_after_silence_prompt_counts(self):
-        await self.build([SILENCE, SILENCE, ("Well, I cooked dinner for my family.", 2.0)],
+        await self.build([SILENCE] * SILENT_LISTENS + [("Well, I cooked dinner for my family.", 2.0)],
                          questions=script.QUESTIONS[:1])
         await self.walk_in()
         await self.until(lambda: FOLLOW in self.spoken())
@@ -262,6 +261,94 @@ class SkipTests(ExperimentRig):
                      "I would rather not have gone to work but I did it anyway because I had to",
                      "We played the next question game", "", "it was nice"):
             self.assertFalse(is_skip_request(text), text)
+
+
+class RobustnessTests(ExperimentRig):
+    async def test_tracking_lost_and_found_during_a_listen(self):
+        """Real-robot crash: set_visitor_close(True) resets the silence timer to None mid-listen."""
+        await self.build([], questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: Q1 in self.spoken() and self.conv._listen_future is not None)
+        self.conv.set_visitor_close(False)   # tracking lost ...
+        self.conv.set_visitor_close(True)    # ... and found again
+        self.furhat.script = [SILENCE] * SILENT_LISTENS
+        self.conv._listen_future.set_result("")   # the open listen ends with nothing heard
+        await self.until(lambda: script.SILENCE_PROMPT in self.spoken())
+        self.assertFalse(self.task.done(), "run() must keep running")
+        self.assertEqual(self.events("error"), [])
+
+    async def test_silence_timing(self):
+        self.assertEqual(SILENT_LISTENS, 3, "prompt after ~15 s, skip ~15 s later (5 s listens)")
+        await self.build([SILENCE] * (SILENT_LISTENS - 1), questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.furhat.script == [])
+        await asyncio.sleep(0.1)
+        self.assertNotIn(script.SILENCE_PROMPT, self.spoken(), "10 s of silence is not enough")
+
+    async def test_error_in_a_round_continues_with_the_next_round(self):
+        await self.build(answers(3), questions=script.QUESTIONS[:1])
+        original, calls = self.conv._model_turn, []
+
+        async def broken_once(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("simulated bug")
+            return await original(*a, **kw)
+        self.conv._model_turn = broken_once
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, THANKS, script.CLOSING],
+                         "round 1 is lost, rounds 2 and 3 go on")
+        self.assertEqual(self.events("error"), ["Q1 round 1: RuntimeError: simulated bug"])
+        self.assertFalse(self.task.done())
+
+    async def test_error_in_a_question_continues_with_the_next_question(self):
+        await self.build(answers(3), questions=script.QUESTIONS[:2])
+        original, calls = self.conv._listen_turn, []
+
+        async def broken_once(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("listen broke")
+            return await original(*a, **kw)
+        self.conv._listen_turn = broken_once
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, Q2, FOLLOW, FOLLOW, THANKS, script.CLOSING])
+        self.assertEqual(self.events("error"), ["Q1: RuntimeError: listen broke"])
+
+    async def test_short_tracking_loss_keeps_the_interview(self):
+        await self.build([], questions=script.QUESTIONS[:1])
+        self.assertEqual(self.controller.config.same_visitor_s, script.LEAVE_GRACE_S)
+        await self.walk_in()
+        await self.until(lambda: Q1 in self.spoken())
+        await self.state("none", "person_left")
+        self.furhat.now += 10                                    # gone 10 s: < LEAVE_GRACE_S
+        await self.state("interaction", "person_entered", user="u2")
+        self.furhat.now += 10
+        await self.state("interaction")
+        self.assertEqual(self.controller.state, AWAKE)
+        self.assertEqual(self.spoken().count(INTRO_N[0]), 1, "no second introduction")
+        self.assertNotIn(script.WELCOME_BACK, self.spoken())
+
+
+class PaceTests(ExperimentRig):
+    async def test_pause_between_fixed_lines_only(self):
+        await self.build(answers(2), rounds=1, questions=script.QUESTIONS[:2])
+        self.conv.pause_s = 0.3
+        times = []
+        speak = self.furhat.request_speak_text
+
+        async def timed(text, *a, **kw):
+            times.append((asyncio.get_running_loop().time(), text))
+            await speak(text, *a, **kw)
+        self.furhat.request_speak_text = timed
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished, timeout=5)
+        gaps = {text: round(t - prev, 2) for (prev, _), (t, text) in zip(times, times[1:])}
+        for text in (INTRO_N[1], Q1, Q2, script.CLOSING):   # fixed line after a fixed line
+            self.assertGreaterEqual(gaps[text], 0.3, text)
+        self.assertLess(gaps[THANKS], 0.3, "a reply right after the answer has no extra pause")
 
 
 class GeminiFallbackTests(ExperimentRig):
@@ -337,7 +424,7 @@ class WakeTests(ExperimentRig):
         await self.state("interaction")         # ... and come close again
         self.assertEqual(self.controller.state, RESTING)
         await self.state("none", "person_left")
-        self.furhat.now += 6
+        self.furhat.now += script.LEAVE_GRACE_S + 1
         await self.state("none")
         self.assertEqual(self.controller.state, DORMANT)
         await self.state("interaction", "person_entered", user="u2")
@@ -362,7 +449,7 @@ class WakeTests(ExperimentRig):
         await self.until(lambda: FOLLOW in self.spoken())
         await asyncio.sleep(0.05)
         await self.state("none", "person_left")
-        self.furhat.now += 6
+        self.furhat.now += script.LEAVE_GRACE_S + 1
         await self.state("none")
         self.assertEqual(self.controller.state, DORMANT)
         await self.until(lambda: not self.conv.session_active)
@@ -397,6 +484,7 @@ class ConditionTests(unittest.TestCase):
         self.assertTrue(golem.summon)
         self.assertEqual(dataclasses.replace(normal, summon=True, dormant_led=golem.dormant_led), golem)
         self.assertNotEqual(normal.dormant_led, InteractionConfig().dormant_led, "no brown ember")
+        self.assertEqual(golem.same_visitor_s, 15.0)
         self.assertIsNone(golem.opening_cue, "no clothing line")
 
     def test_demo_defaults_unchanged(self):
@@ -406,6 +494,7 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(config.dormant_led, "#140802")
         self.assertIsNotNone(config.opening_cue)
         self.assertEqual(config.summon_lines, SUMMON_LINES, "lab demo keeps its summon lines")
+        self.assertEqual(config.same_visitor_s, 5.0, "lab demo keeps the 5 s grace")
 
 
 class DatabaseTests(ExperimentRig):

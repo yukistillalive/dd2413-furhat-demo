@@ -56,15 +56,26 @@ or takes longer than 10 s, a fixed line is used ("Could you tell me a little mor
 that?" or, after the last answer, "Thank you for sharing that."), so the interview never
 stops. Furhat waits 2.5 s of pause before it decides an answer is over (lab demo: 1.8 s).
 
+**Pace:** when the robot says two fixed lines in a row it pauses `PAUSE_BETWEEN_LINES_S`
+(1 s) between them: introduction sentence 1 → 2, introduction → first question, Gemini's
+thank-you or the skip line → next question, and before the closing line. A reply right
+after an answer, the silence prompt and "Hmm..." have no extra pause.
+
+**Errors:** an unexpected error in one round or one question is printed as
+`[experiment] ERROR in ...` and logged as an `error` event; the interview goes on with the
+next round (or the next question). It never shuts the program down.
+
 **Skipping a question** ("That's completely fine. Let's move on." then the next question):
 
 - a short answer (≤ 10 words) that is a skip request: "skip", "pass", "I'll pass", "next
   question", "I'd rather not say", "I prefer not to", "I don't want to answer"... ("I
   passed my exam" or "I skip breakfast" are answers; see `SKIP_PATTERNS`);
 - Gemini sets `skip: true` (a longer way of saying they do not want to answer);
-- silence: ~10 s → "Take your time. If you'd rather not answer, you can just say skip.",
-  ~10 s more → skip. Silence only counts while the participant stands in the interaction
-  zone and the robot is listening (not while it speaks or waits for Gemini);
+- silence: ~15 s → "Take your time. If you'd rather not answer, you can just say skip.",
+  ~15 s more → skip (`SILENCE_S`; an empty listen lasts 5 s, so the real times are
+  multiples of 5 s: 3 empty listens each). Silence only counts while the participant stands
+  in the interaction zone and the robot is listening (not while it speaks or waits for
+  Gemini); losing and finding the participant again restarts the count;
 - the experimenter types `skip`.
 
 **Concern:** if Gemini sets `concern: true` (serious distress, harming themselves or
@@ -72,8 +83,11 @@ others), the robot says one short caring sentence, asks nothing more and goes to
 question. The terminal shows a red **CONCERN** banner with the answer, and an event is
 logged. Check on the participant.
 
-**Participant leaves mid-interview:** after `person_left` + 5 s with nobody back the
-robot goes to sleep (DORMANT). When someone comes back it says "Welcome back. Let's
+**Tracking drops / participant leaves mid-interview:** the robot's tracking sometimes
+loses a person for a moment. After `person_left` it waits `LEAVE_GRACE_S` (15 s; lab demo
+5 s): anyone back within that time is the same participant and the interview just goes on
+(no sleep, no repeated introduction). After 15 s with nobody back the robot goes to sleep
+(DORMANT). When someone comes back it says "Welcome back. Let's
 continue." and asks the current question again from the start (no introduction). In the
 golem condition coming back from the far zone goes through the summoning ritual again.
 
@@ -123,7 +137,8 @@ carry the number of answers given so far). `messages.source`: `intro`, `question
 (participant), `reply` (Gemini or fallback), `skip`, `silence_prompt`, `filler`, `closing`,
 `welcome_back`, `summon` (golem only). Events: `question` (Q id), `skip` (`Q1: keyword:
 ...`, `Q1: model`, `Q1: silence`, `Q1: experimenter`), `concern`, `fallback` (`Q2 round 1:
-timeout after 10 s`, ...), `silence`, `session`, `interview`. Visits, transitions and
+timeout after 10 s`, ...), `error` (`Q1 round 2: TypeError: ...`), `silence`, `session`,
+`interview`. Visits, transitions and
 perception are logged as in the lab demo (see `store/README.md`).
 
 ```sql
@@ -158,6 +173,10 @@ SELECT s.condition, SUBSTR(e.detail, 1, 2) AS question,
 -- concerns (check these by hand)
 SELECT s.participant, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
  WHERE e.type = 'concern';
+
+-- unexpected errors (the interview went on, check what was lost)
+SELECT s.participant, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
+ WHERE e.type = 'error';
 
 -- how often Gemini fell back, per condition
 SELECT s.condition, COUNT(*) FROM events e JOIN sessions s ON s.id = e.session_id

@@ -27,6 +27,10 @@ INTRO = {
 # ---- 2. Summoning ritual (golem only): DORMANT -> SUMMONING lines in interaction/controller.py ----
 
 SUMMON = {"normal": False, "golem": True}
+# Seconds after person_left before the robot gives up and sleeps (lab demo: 5 s). Long, because
+# the robot's tracking drops people for a moment; anyone back within it is the same participant
+# (no sleep, no repeated introduction).
+LEAVE_GRACE_S = 15.0
 # Golem only. Line 1 is said once the participant has stood 1.5 s in the far zone; line 2
 # 10 s later if they are still in the far zone. No first person ("I") and no "Golem".
 SUMMON_LINES = (
@@ -71,11 +75,17 @@ FALLBACK_THANKS = "Thank you for sharing that."                     # after the 
 CONCERN_FALLBACK = "Thank you for telling me. I'm sorry that it has been so hard."
 REPLY_TIMEOUT_S = 10.0   # longer than this -> fallback line
 
+# ---- Pace ----
+# Pause between two fixed lines in a row: introduction 1 -> 2, introduction -> first question,
+# Gemini's thank-you or the skip line -> next question, -> closing line.
+PAUSE_BETWEEN_LINES_S = 1.0
+
 # ---- Silence (per answer) ----
-# An empty listen ends after NO_SPEECH_TIMEOUT_S; ~10 s of silence -> SILENCE_PROMPT,
-# ~10 s more -> SKIP_LINE and the next question.
+# An empty listen ends after NO_SPEECH_TIMEOUT_S, so silence is only checked every 5 s:
+# SILENCE_S = 14 means the prompt comes after 3 empty listens (~15 s), and the skip after
+# 3 more (~15 s after the prompt).
 NO_SPEECH_TIMEOUT_S = 5.0
-SILENCE_S = 9.0
+SILENCE_S = 14.0
 # Pause that ends an answer. Longer than the lab demo (1.8 s): people pause while telling
 # something personal.
 END_SPEECH_TIMEOUT_S = 2.5

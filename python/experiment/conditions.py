@@ -49,6 +49,7 @@ def interaction_config(condition: str) -> InteractionConfig:
     _check(condition)
     return InteractionConfig(
         summon=script.SUMMON[condition],
+        same_visitor_s=script.LEAVE_GRACE_S,   # tracking drops people briefly (lab: 5 s)
         summon_lines=script.SUMMON_LINES,   # only spoken where summon is True (golem)
         opening_cue=None,          # no clothing line; the interview speaks the introduction
         rewake_after_rest=False,   # after the closing line only `next <ID>` wakes the robot
