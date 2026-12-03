@@ -24,11 +24,11 @@ visits exist: messages and events are still logged, with `visit_id` empty.
 
 | Table | One row per | Main columns |
 |---|---|---|
-| `sessions` | program run | `started_at`, `ended_at`, `model`, `scenario`, `system_prompt` |
+| `sessions` | program run (experiment: participant) | `started_at`, `ended_at`, `model`, `scenario`, `system_prompt`, `participant`, `condition` |
 | `visits` | visitor | `user_id`, `started_at`, `ended_at`, `end_reason` (`left`, `passed_by`, `shutdown`), `reached` (`DORMANT`, `SUMMONING` or `AWAKE`, the furthest state) |
 | `perception` | perception snapshot, only inside a visit | `distance_m`, `distance_raw`, `smoothed_distance_m`, `zone`, `user_count`, `tracking`, `target_visible`, `robot_state`, `data_age_s` |
 | `transitions` | state change | `from_state`, `to_state`, `reason` |
-| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text` |
+| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text`, `question`, `round` |
 | `events` | technical event | `type`, `detail` (skips, rate limits, errors, silence prompts, emotions, filler, ...) |
 
 All tables have `session_id`, `ts` (UTC, milliseconds). `messages`, `events`,
@@ -36,7 +36,9 @@ All tables have `session_id`, `ts` (UTC, milliseconds). `messages`, `events`,
 
 `messages.source` says where a line came from: `asr` (what the visitor said), `opening`,
 `reply`, `cue` (the line after a mode switch), `filler` ("Hmm..."), `silence_prompt`,
-`summon` (DORMANT/SUMMONING lines from the controller), `system`.
+`summon` (DORMANT/SUMMONING lines from the controller), `system`. The experiment adds
+`intro`, `question`, `skip`, `closing` and `welcome_back`, and fills `question` / `round`
+(see `experiment/README.md`). `participant` and `condition` are empty outside the experiment.
 
 `messages.latency_ms` is set on `reply` lines only: the time from the end of the
 visitor's speech until the robot starts to answer.

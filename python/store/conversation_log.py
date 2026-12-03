@@ -5,7 +5,8 @@ moment they are confirmed approaching (person_entered) until the Golem goes back
 to sleep after they left. A visit that returns inside the 5 s same-visitor grace
 window stays one visit.
 
-    sessions     one per program run (model, scenario, flags)
+    sessions     one per program run (model, scenario, flags); in the experiment
+                 (--experiment) one per participant, with participant and condition
     visits       one per visitor: started_at, ended_at, end_reason, reached (DORMANT/SUMMONING/AWAKE)
     perception   distance, zone, user count, tracking, robot state; only while a visit is open
     transitions  DORMANT/SUMMONING/AWAKE changes with their reason
@@ -122,8 +123,10 @@ CREATE INDEX IF NOT EXISTS idx_transitions_visit ON transitions(visit_id, id);
 
 # Columns added after the first version: older .db files get them via ALTER TABLE.
 ADDED_COLUMNS = {
+    "sessions": {"participant": "TEXT", "condition": "TEXT"},
     "messages": {"visit_id": "INTEGER", "visit_t": "REAL", "source": "TEXT", "mode": "TEXT",
-                 "emotion": "TEXT", "latency_ms": "INTEGER", "raw_text": "TEXT"},
+                 "emotion": "TEXT", "latency_ms": "INTEGER", "raw_text": "TEXT",
+                 "question": "TEXT", "round": "INTEGER"},
     "events": {"visit_id": "INTEGER", "visit_t": "REAL"},
 }
 
@@ -178,10 +181,13 @@ class ConversationLog:
 
     # ---- program run ----
 
-    async def start_session(self, model: str, scenario: str, system_prompt: str) -> int:
+    async def start_session(self, model: str, scenario: str, system_prompt: str, *,
+                            participant: str | None = None, condition: str | None = None) -> int:
+        """One row per program run; in the experiment one per participant (next <ID>)."""
         self.session_id = await self._exec(
-            "INSERT INTO sessions(started_at, model, scenario, system_prompt) VALUES (?,?,?,?)",
-            (_now(), model, scenario, system_prompt))
+            "INSERT INTO sessions(started_at, model, scenario, system_prompt, participant, condition)"
+            " VALUES (?,?,?,?,?,?)",
+            (_now(), model, scenario, system_prompt, participant, condition))
         return self.session_id
 
     async def end_session(self):
@@ -251,17 +257,21 @@ class ConversationLog:
     async def log_message(self, role: str, text: str, interrupted: bool = False, *,
                           source: str | None = None, mode: str | None = None,
                           emotion: str | None = None, latency_ms: int | None = None,
-                          raw_text: str | None = None):
-        """source: asr | opening | reply | cue | filler | silence_prompt | summon | system.
-        latency_ms: from the end of the visitor's speech until the robot starts to answer."""
+                          raw_text: str | None = None, question: str | None = None,
+                          round: int | None = None):
+        """source: asr | opening | reply | cue | filler | silence_prompt | summon | system;
+        in the experiment also intro | question | skip | closing | welcome_back.
+        latency_ms: from the end of the visitor's speech until the robot starts to answer.
+        question / round (experiment): e.g. "Q1" and the answer number (0 = the question itself)."""
         text = text.strip()
         if not text or self.session_id is None:
             return
         await self._exec(
             "INSERT INTO messages(session_id, visit_id, visit_t, ts, role, text, source, mode,"
-            " emotion, latency_ms, raw_text, interrupted) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " emotion, latency_ms, raw_text, interrupted, question, round)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (self.session_id, self.visit_id, self._visit_t(), _now(), role, text, source, mode,
-             emotion, latency_ms, raw_text, int(interrupted)))
+             emotion, latency_ms, raw_text, int(interrupted), question, round))
 
     async def log_event(self, type_: str, detail: str = ""):
         if self.session_id is None:

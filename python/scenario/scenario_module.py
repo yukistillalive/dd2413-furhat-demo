@@ -68,28 +68,48 @@ def _srgb_to_linear(channel: int) -> float:
     return ((value + 0.055) / 1.055) ** 2.4
 
 
-def breathing_led(hex_color: str, period: float = 6.4, steps: int = 160, floor: float = 0.18) -> tuple[tuple[str, float], ...]:
+# Brightest channel of the LED ring frames. Kept under 100 so a colour does not wash out.
+LED_PEAK = 88
+# Default blue factor: this ring's blue is much stronger than a monitor's.
+BLUE_SCALE = 0.35
+
+
+def _led_ratios(hex_color: str, blue_scale: float) -> tuple[float, float, float]:
+    color = hex_color.lstrip("#")
+    linear = [_srgb_to_linear(int(color[i:i + 2], 16)) for i in (0, 2, 4)]
+    peak = max(linear) or 1.0
+    return (linear[0] / peak, linear[1] / peak, linear[2] / peak * blue_scale)
+
+
+def led_color(hex_color: str, level: float = 1.0, blue_scale: float = BLUE_SCALE) -> str:
+    """One #RRGGBB value for the LED ring: the hue of hex_color at `level` (0..1) of LED_PEAK.
+
+    Same mapping as breathing_led(), so led_color(c, 0.2, b) is a dim version of the
+    breathing colour (used for the sleep light).
+    """
+    rgb = tuple(max(0, min(127, round(LED_PEAK * ratio * level)))
+                for ratio in _led_ratios(hex_color, blue_scale))
+    return "#{:02X}{:02X}{:02X}".format(*rgb)
+
+
+def breathing_led(hex_color: str, period: float = 6.4, steps: int = 160, floor: float = 0.18,
+                  blue_scale: float = BLUE_SCALE) -> tuple[tuple[str, float], ...]:
     """One slow breath of a screen color, remapped for Furhat's LED ring.
 
     The wire format stays #RRGGBB. A light tint such as #D9B270 still has a
     large blue byte, and this ring's blue is much stronger than a monitor's,
-    so those bytes come out cold white. The hue is kept, blue is reduced,
-    and the brightest channel stays under 100 so the color does not wash out.
-    Brightness follows a cosine in small steps, so the change stays continuous.
+    so those bytes come out cold white. The hue is kept, blue is multiplied by
+    blue_scale (default 0.35, right for warm tints; white or purple need more,
+    see experiment/led_preview.py), and the brightest channel stays under 100
+    so the color does not wash out. Brightness follows a cosine in small steps,
+    so the change stays continuous.
     """
-    color = hex_color.lstrip("#")
-    linear = [_srgb_to_linear(int(color[i:i + 2], 16)) for i in (0, 2, 4)]
-    peak = max(linear) or 1.0
-    # Blue is scaled down: on this hardware it otherwise pulls the tint cool.
-    ratios = (linear[0] / peak, linear[1] / peak, linear[2] / peak * 0.35)
-    led_peak = 88
     hold = period / steps
     frames = []
     for step in range(steps):
         wave = 0.5 - 0.5 * math.cos(2 * math.pi * step / steps)
         level = floor + (1.0 - floor) * wave
-        rgb = tuple(max(0, min(127, round(led_peak * ratio * level))) for ratio in ratios)
-        frames.append(("#{:02X}{:02X}{:02X}".format(*rgb), hold))
+        frames.append((led_color(hex_color, level, blue_scale), hold))
     return tuple(frames)
 
 

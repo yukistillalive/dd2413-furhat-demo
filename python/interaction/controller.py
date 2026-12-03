@@ -20,6 +20,12 @@ states and tells the behaviour layers what to do:
     RESTING --far zone, then interaction zone again---------> AWAKE
     SUMMONING / AWAKE / RESTING --person_left, nobody back within 5 s--> DORMANT
 
+Everything above is the default (InteractionConfig()). The experiment
+(experiment/) changes it through config and a can_wake callback only:
+summon=False skips SUMMONING (the far zone does nothing), rewake_after_rest=False
+keeps RESTING asleep, dormant_led sets the sleep light, and can_wake() returning
+False keeps the robot asleep whatever the visitor does (interview finished).
+
 Same-visitor rule: person_left does not put the Golem to sleep at once. It
 waits 5 s; if someone is confirmed in that window they are the same visitor
 (the robot's user id can change when a person moves) and the current state
@@ -60,6 +66,16 @@ class InteractionConfig:
     summon_repeat_s: float = 10.0  # gap between summon lines
     max_summons: int = 2
     same_visitor_s: float = 5.0    # grace after person_left before sleeping; back within it = same visitor
+    # False: no SUMMONING at all. The far zone does nothing; the interaction zone wakes the robot.
+    summon: bool = True
+    # Opening passed to conversation.start_session() on a new AWAKE: a cue for Gemini
+    # (with the camera frame), or None to speak fallback_greeting as is.
+    opening_cue: str | None = OPENING_CUE
+    fallback_greeting: str = FALLBACK_GREETING
+    return_line: str = RETURN_LINE  # RESTING -> AWAKE
+    # False: RESTING never wakes by stepping back and returning (only person_left -> DORMANT).
+    rewake_after_rest: bool = True
+    dormant_led: str = DORMANT_LED  # held while DORMANT, SUMMONING and RESTING
 
 
 @dataclass
@@ -71,12 +87,14 @@ class Visitor:
 
 class InteractionController:
     def __init__(self, furhat, gui, conversation, scenario, config: InteractionConfig | None = None,
-                 clock=time.monotonic, log=print, store=None):
+                 clock=time.monotonic, log=print, store=None, can_wake=None):
         self.furhat = furhat
         self.gui = gui
         self.conversation = conversation
         self.scenario = scenario
         self.config = config or InteractionConfig()
+        # can_wake() False: stay asleep (no SUMMONING, no AWAKE) whatever the visitor does.
+        self.can_wake = can_wake or (lambda: True)
         self.clock = clock
         self.log = log
         # Optional ConversationLog: one visit = person_entered until the Golem sleeps again.
@@ -149,12 +167,15 @@ class InteractionController:
             return
         if not state.get("target_visible") or zone not in ("far", "interaction"):
             return
+        if self.state in (DORMANT, RESTING) and not self.can_wake():
+            self._far_since = None
+            return
 
         if self.state == DORMANT:
             if zone == "interaction":
                 # Reached before 1.5 s in the far zone, otherwise we would be SUMMONING.
                 self._go(AWAKE, "walked straight in", now)
-            else:  # far: wait for the dwell time
+            elif self.config.summon:  # far: wait for the dwell time
                 if self._far_since is None:
                     self._far_since = now
                 if now - self._far_since >= self.config.far_dwell_s:
@@ -169,7 +190,7 @@ class InteractionController:
                 visitor.last_summon_at = now
                 self.log(f"[interaction] summon {index + 1}/{self.config.max_summons}")
                 self._launch(self._act_summon_line, index)
-        elif self.state == RESTING:
+        elif self.state == RESTING and self.config.rewake_after_rest:
             # Never summon here: this visitor already talked. Wake only after they
             # step out of the interaction zone (> exit distance) and come back in.
             if zone == "far" and not self._stepped_back:
@@ -179,10 +200,31 @@ class InteractionController:
                 self._go(AWAKE, "came back after stepping out", now)
         # AWAKE: only person_left (or the silence farewell, see rest()) ends it
 
-    def rest(self):
-        """conversation.on_rest: the silent visitor got the farewell, the session has ended."""
+    def rest(self, reason: str = "visitor silent after the prompt"):
+        """conversation.on_rest: the conversation has ended its session (silence farewell,
+        or in the experiment the closing line). Asleep, but the visitor is still there."""
         if self.state == AWAKE:
-            self._go(RESTING, "visitor silent after the prompt", self.clock())
+            self._go(RESTING, reason, self.clock())
+
+    def reset(self, reason: str = "reset"):
+        """Forget the current visitor and go DORMANT (experiment: next participant).
+
+        Someone still standing in front of the robot does not count as a new visitor:
+        the next person_entered (after they have left the camera view) does.
+        """
+        now = self.clock()
+        self.visitor = None
+        self._left_visitor = None
+        self._far_since = None
+        self._stepped_back = False
+        if self.state != DORMANT:
+            self._go(DORMANT, reason, now)
+        else:
+            self._record("end_visit", reason)
+
+    @property
+    def visitor_present(self) -> bool:
+        return self.visitor is not None
 
     def _handle_events(self, events: list, now: float):
         if events and max(e.get("sequence", 0) for e in events) < self._last_seq:
@@ -278,7 +320,7 @@ class InteractionController:
         await self.conversation.end_session()
         await self._quietly(self.furhat.request_speak_stop())
         await self.gui.golem.sleep()
-        await self.scenario.hold_led(DORMANT_LED)
+        await self.scenario.hold_led(self.config.dormant_led)
 
     async def _act_summoning(self, speak: bool):
         # Half-awake: not awaken(). Eyes open just enough for the "serene" half-closed lids.
@@ -302,7 +344,7 @@ class InteractionController:
         # The conversation already spoke the farewell and ended; end_session() is a no-op then.
         await self.conversation.end_session()
         await self.gui.golem.sleep()
-        await self.scenario.hold_led(DORMANT_LED)
+        await self.scenario.hold_led(self.config.dormant_led)
 
     async def _act_awake(self, returning: bool = False):
         await self._quietly(self.furhat.request_speak_stop())
@@ -312,9 +354,9 @@ class InteractionController:
         await perform(self.gui.face, "warm")
         if returning:
             # Same visitor woke a resting Golem: short fixed line, no clothing, keep the history.
-            self.conversation.start_session(None, RETURN_LINE, keep_history=True)
+            self.conversation.start_session(None, self.config.return_line, keep_history=True)
         else:
-            self.conversation.start_session(OPENING_CUE, FALLBACK_GREETING)
+            self.conversation.start_session(self.config.opening_cue, self.config.fallback_greeting)
 
     async def _quietly(self, coro):
         try:
