@@ -32,7 +32,7 @@ for the full backend.
 python main.py --host=192.168.0.52 --auth_key=mykey123
 ```
 
-Useful options: `--no-vision` (no camera), `--scenario default|golem|vision`, `--golem-face FACE_ID`, `--prompt "..."` (custom system prompt), `--model` (default `gemini-3.8-flash-lite`), `--frame_interval`, `--log-db conversations.db`, `--debug-ui`, `--debug`.
+Useful options: `--no-vision` (no camera), `--scenario default|golem|vision`, `--golem-face FACE_ID`, `--prompt "..."` (custom system prompt), `--model` (default `gemini-3.8-flash-lite`), `--frame_interval`, `--log-db conversations.db`, `--participant ID`, `--debug-ui`, `--debug`.
 
 Speech is Gemini text spoken by Furhat TTS (`request.speak.text`). The Gemini Live audio path is parked in `conversation/gemini_live_audio.py`.
 
@@ -62,7 +62,7 @@ Gemini replies as `{"say": "...", "emotion": "<label>"}`. The label is one of th
 
 ## Conversation log
 
-`--log-db conversations.db` stores the transcript in SQLite. Without that flag, nothing is written. The file has three tables: `sessions` (model, behavior, system prompt), `messages` (`user` and `robot` text), and `events` (behavior changes, skipped fragments, rate limits, Gemini errors). Audio and camera frames are not stored. `*.db` is gitignored.
+`--log-db conversations.db` stores the transcript in SQLite. Without that flag, nothing is written. At startup the console asks for a participant ID (or pass `--participant P07`); one run is one session for one participant, so restart the program for each participant. The file has three tables: `sessions` (participant ID, model, behavior, system prompt), `messages` (`user` and `robot` text), and `events` (behavior changes, skipped fragments, rate limits, Gemini errors). Audio and camera frames are not stored. `*.db` is gitignored.
 
 ## Debug UI
 

@@ -1,4 +1,4 @@
-# store: conversation and perception data logging
+# store: conversation logging per participant
 
 run the command
 
@@ -6,72 +6,72 @@ run the command
 python main.py --host <ip> --auth_key <key> --gui --interaction --log-db conversations.db
 ```
 
-## The unit: a visit
+Before anything connects, the console asks:
 
-A **visit** is one visitor's perception-action loop. It starts when the controller
-confirms a person approaching (`person_entered`) and ends when the Golem goes back to
-sleep after they left. Everything logged in between carries the `visit_id`.
+```
+Participant ID for this session: P07
+Logging participant P07 to conversations.db
+```
 
-- Someone who comes back within the 5 s same-visitor window stays the same visit.
-- Someone detected who leaves before the Golem reacts is a short visit (`passed_by`).
-- `visit_t` on every row is the number of seconds since the visit started, so "how long
-  after arrival did the robot speak" is a subtraction.
+Or give it on the command line: `--participant P07`. An empty ID is not accepted. If the
+ID already has a session in the file, you are asked to confirm, so a typo or a forgotten
+change between participants does not silently merge two people.
 
-Visits are only opened by the interaction controller (`--interaction`). Without it, no
-visits exist: messages and events are still logged, with `visit_id` empty.
+## The unit: a session
+
+A **session** is one program run with one participant. **Run the program once per
+participant**: stop it (Ctrl+C) after each person and start it again with the next ID.
+Everything logged during the run carries the `session_id`, and the session row holds the
+`participant_id`.
+
+Only conversation data is stored: what was said and technical events. No audio, no camera
+frames, no distance or tracking data, no state transitions.
 
 ## Tables
 
 | Table | One row per | Main columns |
 |---|---|---|
-| `sessions` | program run | `started_at`, `ended_at`, `model`, `scenario`, `system_prompt` |
-| `visits` | visitor | `user_id`, `started_at`, `ended_at`, `end_reason` (`left`, `passed_by`, `shutdown`), `reached` (`DORMANT`, `SUMMONING` or `AWAKE`, the furthest state) |
-| `perception` | perception snapshot, only inside a visit | `distance_m`, `distance_raw`, `smoothed_distance_m`, `zone`, `user_count`, `tracking`, `target_visible`, `robot_state`, `data_age_s` |
-| `transitions` | state change | `from_state`, `to_state`, `reason` |
-| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text` |
-| `events` | technical event | `type`, `detail` (skips, rate limits, errors, silence prompts, emotions, filler, ...) |
+| `sessions` | program run = participant | `participant_id`, `started_at`, `ended_at`, `model`, `scenario`, `system_prompt` |
+| `messages` | thing said | `role` (`user`/`robot`), `text`, `source`, `mode`, `emotion`, `latency_ms`, `raw_text`, `interrupted` |
+| `events` | technical event | `type`, `detail` (skips, rate limits, errors, silence prompts, behaviour changes, filler, ...) |
 
-All tables have `session_id`, `ts` (UTC, milliseconds). `messages`, `events`,
-`perception` and `transitions` also have `visit_id` and `visit_t`.
+`messages` and `events` have `session_id`, `t` (seconds since the session started) and
+`ts` (UTC, milliseconds).
 
-`messages.source` says where a line came from: `asr` (what the visitor said), `opening`,
-`reply`, `cue` (the line after a mode switch), `filler` ("Hmm..."), `silence_prompt`,
-`summon` (DORMANT/SUMMONING lines from the controller), `system`.
+`messages.source` says where a line came from: `asr` (what the participant said),
+`opening`, `reply`, `cue` (the line after a mode switch), `filler` ("Hmm..."),
+`silence_prompt`, `summon` (lines spoken while summoning, `--interaction`), `system`.
 
 `messages.latency_ms` is set on `reply` lines only: the time from the end of the
-visitor's speech until the robot starts to answer.
+participant's speech until the robot starts to answer.
 
-`perception` rows are written at once when something changes (zone, tracking, user count,
-target, robot state) and otherwise at most once per second
-(`PERCEPTION_MIN_INTERVAL_S`). The distance itself is not part of the change check, so a
-person walking inside one zone is sampled at 1 Hz.
+With `--interaction` the Golem may wake, rest and wake again during one run; that is
+still one session. `events` rows with `type = 'session'` mark where each conversation
+inside the run starts.
 
 ## Example queries
 
 ```sql
--- one visit as a timeline
-SELECT visit_t, 'said' AS what, role || ': ' || text FROM messages WHERE visit_id = 3
-UNION ALL
-SELECT visit_t, 'state', from_state || ' -> ' || to_state || ' (' || reason || ')'
-  FROM transitions WHERE visit_id = 3
-ORDER BY 1;
+-- all participants
+SELECT id, participant_id, started_at, ended_at FROM sessions;
 
--- distance over a visit
-SELECT visit_t, distance_m, zone, robot_state FROM perception WHERE visit_id = 3;
+-- one participant's conversation as a timeline
+SELECT m.t, m.role, m.source, m.text
+  FROM messages m JOIN sessions s ON s.id = m.session_id
+ WHERE s.participant_id = 'P07'
+ ORDER BY m.id;
 
--- how many visits reached a conversation?
-SELECT reached, COUNT(*) FROM visits GROUP BY reached;
+-- turns and response times per participant
+SELECT s.participant_id,
+       SUM(m.role = 'user') AS user_turns,
+       AVG(CASE WHEN m.source = 'reply' THEN m.latency_ms END) AS avg_latency_ms
+  FROM messages m JOIN sessions s ON s.id = m.session_id
+ GROUP BY s.participant_id;
 
--- how long did visitors stay?
-SELECT id, ROUND((julianday(ended_at) - julianday(started_at)) * 86400) AS seconds
-  FROM visits WHERE ended_at IS NOT NULL;
-
--- response times
-SELECT COUNT(*), AVG(latency_ms), MAX(latency_ms) FROM messages WHERE source = 'reply';
-
--- what went wrong
-SELECT visit_id, visit_t, type, detail FROM events
- WHERE type IN ('gemini_error', 'rate_limit', 'tts_failed', 'appearance', 'skipped');
+-- what went wrong, per participant
+SELECT s.participant_id, e.t, e.type, e.detail
+  FROM events e JOIN sessions s ON s.id = e.session_id
+ WHERE e.type IN ('gemini_error', 'rate_limit', 'tts_failed', 'skipped');
 ```
 
 Open it with `sqlite3 conversations.db` or any SQLite viewer.
@@ -79,27 +79,20 @@ Open it with `sqlite3 conversations.db` or any SQLite viewer.
 ## Using it from code
 
 ```python
-log = ConversationLog("conversations.db")
+log = ConversationLog("conversations.db", participant_id="P07")
 await log.start_session(model, scenario, system_prompt)   # once per run
-
-log.start_visit(user_id, scenario)                        # sync: safe in perception callbacks
-log.log_perception(snapshot, robot_state)                 # sync, thinned
-log.log_transition("DORMANT", "AWAKE", "walked straight in")
 await log.log_message("robot", text, source="reply", mode="golem", emotion="warm", latency_ms=900)
 await log.log_event("silence", "prompt")
-log.end_visit("left")
-
 await log.end_session()
 log.close()
 ```
 
 - All writes happen on one worker thread, in the order they are called, so they never
-  block the conversation loop. `start_visit`, `end_visit`, `log_perception` and
-  `log_transition` are plain functions that queue the write and return at once.
-  `log_message`, `log_event`, `start_session` and `end_session` are `async`: awaiting
-  them waits until the row is written.
+  block the conversation loop. Awaiting a call waits until the row is written.
 - Writes before `start_session()` are ignored (messages and events need a session).
-- An existing `.db` from an older version is migrated automatically (new columns are added).
+- A `.db` from an older version is migrated automatically (`participant_id` and `t` are
+  added). Its old `visits`, `perception` and `transitions` tables are kept but no longer
+  written. Starting a new file for a study is simpler.
 
 ## Test database
 
@@ -109,10 +102,8 @@ python -m store.make_test_db            # creates store/testdata/test_conversati
 python -m store.make_test_db --force    # rebuild it
 ```
 
-Five invented visits written through the real logger (same code path as a live run), with
-a fake clock, so the output is identical every time: one that is summoned and talks (with a
-slow reply, a filler line and a silence prompt), one that walks straight in (a Gemini error
-and a skipped utterance), one that only passes by, one that leaves and comes back inside the
-5 s grace window, and one that switches mode by voice while perception goes stale.
-Try the example queries above against it. The `.db` is ignored by git; the script is
-what is committed.
+Three invented participants (P01, P02, P03), each in their own session, written through
+the real logger with a fake clock, so the output is identical every time: one summoned
+conversation with a slow reply, a filler line and a silence prompt; one with a Gemini
+error and a skipped utterance; one that switches mode by voice. Try the example queries
+above against it. The `.db` is ignored by git; the script is what is committed.
