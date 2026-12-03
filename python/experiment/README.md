@@ -23,7 +23,7 @@ Exactly three things (checked by `test_experiment.py`):
 
 | | normal | golem |
 |---|---|---|
-| Introduction, 1st sentence | "Hello. I'm a companion robot here listening to you. Let's talk about your recent life and feelings." | "Hello. I'm a mythical artificial being here listening to you. Tell me anything about your recent life and feelings." |
+| Introduction (one sentence) | "Let's talk about your recent life and feelings." | "Tell me anything about your recent life and feelings." |
 | Waking up | no summoning: the far zone does nothing; walking into the interaction zone wakes the robot | summoning ritual: far zone ≥ 1.5 s → SUMMONING (half-open eyes, up to two summon lines, below) → interaction zone → awake |
 | LED | white breathing light, dim white while asleep | purple breathing light, dim purple while asleep |
 
@@ -33,7 +33,7 @@ the far zone. They avoid the first person and the word "Golem". Change them in
 `SUMMON_LINES` in `script.py` (the lab demo keeps its own lines in `interaction/controller.py`).
 
 Everything else is the same: the robot's startup voice (not the golem male voice), the
-startup face, the expressions, the 2nd introduction sentence, the Gemini system prompt,
+startup face, the expressions, the Gemini system prompt,
 questions, follow-up rules, closing, filler ("Hmm...") and fallbacks. There is no
 clothing comment. The camera stream is not started (the distance comes from Furhat's user
 tracking) and no image is sent to Gemini.
@@ -41,7 +41,7 @@ tracking) and no image is sent to Gemini.
 ## Interview flow
 
 ```
-wake up -> introduction (2 fixed sentences)
+wake up -> introduction (1 fixed sentence, INTRO in script.py)
 for each question in script.QUESTIONS:
     the robot reads the question
     answer 1  -> follow-up in direction followups[0]   (Gemini words it)
@@ -62,7 +62,7 @@ words them naturally:
 
 | question | after answer 1, ask about | after answer 2, ask about |
 |---|---|---|
-| Q1 "What's something you did recently that you remember particularly well? Could you briefly describe what happened?" | how they felt during it | why this moment stayed with them or what it meant to them |
+| Q1 "How have the last few days been for you? Anything fun?" | one moment from those days that stood out to them, and what happened | how that moment made them feel |
 | Q2 "What do you usually do in your spare time? Why?" | how doing it makes them feel | how they got into it, or what they enjoy most about it |
 | Q3 "Is there something you've been feeling worried or uncertain about recently? If you feel comfortable sharing, how has it affected you?" | how they feel when they think about it | what helps them, or what they hope for, about it |
 
@@ -82,7 +82,8 @@ that?" is used, so the interview never stops. Furhat waits 5 s of pause before i
 an answer is over (lab demo: 1.8 s).
 
 **Pace:** when the robot says two fixed lines in a row it pauses `PAUSE_BETWEEN_LINES_S`
-(1 s) between them: introduction sentence 1 → 2, introduction → first question, "Okay."
+(1 s) between them: introduction → first question (and between introduction lines if
+`INTRO` has more than one), "Okay."
 or the skip line → next question. A follow-up right after an answer, "Okay.", the closing
 after the last answer, the silence prompt and "Hmm..." have no extra pause.
 

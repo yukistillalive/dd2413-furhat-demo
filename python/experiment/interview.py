@@ -2,7 +2,7 @@
 
 Flow per participant (one controller session = from AWAKE until the robot sleeps):
 
-    introduction (2 fixed lines)            -- once per participant
+    introduction (INTRO lines)              -- once per participant
     for each question:
         question (fixed line)
         answer k < rounds -> Gemini words one follow-up in the fixed direction followups[k-1]

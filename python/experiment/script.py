@@ -1,27 +1,18 @@
 """Everything the robot says or uses in the experiment, in one place.
 
 Edit this file to change the interview. The two conditions differ ONLY in:
-  INTRO (first sentence), whether the summoning ritual runs (SUMMON), and LED.
+  INTRO, whether the summoning ritual runs (SUMMON), and LED.
 Everything else below is shared by both conditions.
 """
 
 CONDITIONS = ("normal", "golem")
 
-# ---- 1. Introduction: two fixed sentences, spoken as is (no Gemini) ----
+# ---- 1. Introduction: fixed sentences, spoken as is (no Gemini) ----
+# A tuple of lines per condition; consecutive lines are separated by PAUSE_BETWEEN_LINES_S.
 
-_INTRO_SECOND = ("You can share as much or as little as you feel comfortable with, "
-                 "and you can skip any question. There are no right or wrong answers.")
 INTRO = {
-    "normal": (
-        "Hello. I'm a companion robot here listening to you. "
-        "Let's talk about your recent life and feelings.",
-        _INTRO_SECOND,
-    ),
-    "golem": (
-        "Hello. I'm a mythical artificial being here listening to you. "
-        "Tell me anything about your recent life and feelings.",
-        _INTRO_SECOND,
-    ),
+    "normal": ("Let's talk about your recent life and feelings.",),
+    "golem": ("Tell me anything about your recent life and feelings.",),
 }
 
 # ---- 2. Summoning ritual (golem only): DORMANT -> SUMMONING lines in interaction/controller.py ----
@@ -58,10 +49,9 @@ DORMANT_LED_MAX = 20
 # Every question needs exactly ROUNDS - 1 followups (checked at start-up).
 QUESTIONS = (
     dict(id="Q1",
-         text="What's something you did recently that you remember particularly well? "
-              "Could you briefly describe what happened?",
-         followups=("how they felt during it",
-                    "why this moment stayed with them or what it meant to them")),
+         text="How have the last few days been for you? Anything fun?",
+         followups=("one moment from those days that stood out to them, and what happened",
+                    "how that moment made them feel")),
     dict(id="Q2",
          text="What do you usually do in your spare time? Why?",
          followups=("how doing it makes them feel",

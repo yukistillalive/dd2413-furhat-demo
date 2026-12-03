@@ -402,7 +402,7 @@ class PaceTests(ExperimentRig):
         await self.until(lambda: self.conv.finished, timeout=5)
         gaps = {text: round(t - prev, 2) for (prev, _), (t, text) in zip(times, times[1:])}
         self.assertEqual([t for _, t in times], [*INTRO_N, Q1, OKAY, Q2, script.CLOSING])
-        for text in (INTRO_N[1], Q1, Q2):   # a fixed line right after a fixed line
+        for text in (*INTRO_N[1:], Q1, Q2):   # a fixed line right after a fixed line
             self.assertGreaterEqual(gaps[text], 0.3, text)
         for text in (OKAY, script.CLOSING):   # right after the participant's answer
             self.assertLess(gaps[text], 0.3, text)
@@ -428,7 +428,7 @@ class GeminiFallbackTests(ExperimentRig):
         self.model = [("slow", 0.2)]
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.spoken()[2:5], [Q1, "Hmm...", FOLLOW])
+        self.assertEqual(self.spoken()[len(INTRO_N):len(INTRO_N) + 3], [Q1, "Hmm...", FOLLOW])
 
     async def test_concern(self):
         await self.build(answers(1, "Lately I sometimes think about hurting myself"), questions=script.QUESTIONS[:2])
@@ -466,8 +466,9 @@ class WakeTests(ExperimentRig):
             await self.state("far")
         self.assertEqual(self.spoken(), list(script.SUMMON_LINES[:2]))
         await self.state("interaction")
-        await self.until(lambda: INTRO_G[1] in self.spoken())
-        self.assertEqual(self.spoken()[2:4], list(INTRO_G))
+        await self.until(lambda: INTRO_G[-1] in self.spoken())
+        summons = len(script.SUMMON_LINES[:2])
+        self.assertEqual(self.spoken()[summons:summons + len(INTRO_G)], list(INTRO_G))
 
     def test_experiment_summon_lines(self):
         self.assertNotEqual(script.SUMMON_LINES, SUMMON_LINES, "the experiment has its own lines")
@@ -579,7 +580,7 @@ class DatabaseTests(ExperimentRig):
         rows = db.execute("SELECT role, source, question, round, text FROM messages WHERE session_id=? ORDER BY id",
                           (first,)).fetchall()
         self.assertEqual([(r[0], r[1], r[2], r[3]) for r in rows], [
-            ("robot", "intro", None, None), ("robot", "intro", None, None),
+            *[("robot", "intro", None, None)] * len(INTRO_N),
             ("robot", "question", "Q1", 0),
             ("user", "asr", "Q1", 1), ("robot", "reply", "Q1", 1),
             ("user", "asr", "Q1", 2),
@@ -588,7 +589,7 @@ class DatabaseTests(ExperimentRig):
             ("user", "asr", "Q2", 1), ("robot", "skip", "Q2", 1),
             ("robot", "closing", None, None),
         ])
-        self.assertEqual(rows[4][4], script.FALLBACK_FOLLOWUP)
+        self.assertEqual(next(r[4] for r in rows if r[1] == "reply"), script.FALLBACK_FOLLOWUP)
         events = db.execute("SELECT type, detail FROM events WHERE session_id=? ORDER BY id", (first,)).fetchall()
         kinds = [t for t, _ in events]
         self.assertEqual([d for t, d in events if t == "question"], ["Q1", "Q2"])
