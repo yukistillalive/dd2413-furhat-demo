@@ -3,7 +3,7 @@
     python main.py --host <ROBOT_IP> --auth_key <KEY>
 
     conversation/  Gemini text -> Furhat TTS; Live audio path is parked
-    store/         Conversation log       - SQLite transcript (--log-db)
+    store/         Conversation log       - SQLite transcript per participant (--log-db, --participant)
     debug_hub/     Debug hub              - live feed for ../debug-ui (--debug-ui)
     vision/        Vision Perception      - Furhat camera frames
     scenario/      Scenario Setting       - prompt -> WebSocket requests
@@ -33,12 +33,40 @@ from vision.perception_state import PerceptionConfig
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
 
+def ask_participant(log: ConversationLog, given: str | None) -> str:
+    """Participant ID for this run: from --participant, otherwise typed in the console.
+    A reused ID is allowed only after confirming, so two people never share one ID by accident."""
+    while True:
+        pid = (given or input("Participant ID for this session: ")).strip()
+        given = None
+        if not pid:
+            print("A participant ID is required when --log-db is set (Ctrl+C to quit).")
+            continue
+        existing = log.sessions_for(pid)
+        if existing:
+            answer = input(f"{pid} already has {existing} session(s) in {log.path}. "
+                           f"Log another session for {pid}? [y/N] ").strip().lower()
+            if answer not in ("y", "yes"):
+                continue
+        return pid
+
+
 async def main(args):
+    # Conversation log: one session per run, tagged with the participant ID typed here.
+    # Asked first, before anything connects or speaks.
+    log = None
+    if args.log_db:
+        log = ConversationLog(args.log_db)
+        log.participant_id = ask_participant(log, args.participant)
+        print(f"Logging participant {log.participant_id} to {args.log_db}")
+
     furhat = AsyncFurhatClient(args.host, auth_key=args.auth_key)
     try:
         await furhat.connect()
     except Exception as e:
         print(f"Failed to connect to Furhat on {args.host}: {e}")
+        if log:
+            log.close()
         return
 
     # Scenario Setting module. Camera-on does not replace the chatbot persona;
@@ -65,7 +93,6 @@ async def main(args):
         await gui.start(panel_port=args.gui_port, awake=not args.interaction)
 
     # Realtime Conversation module. The log and debug hub are optional.
-    log = ConversationLog(args.log_db) if args.log_db else None
     hub = DebugHub(port=args.debug_ui_port) if args.debug_ui else None
     if hub:
         await hub.start()
@@ -170,6 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-vision", action="store_true", help="Run without the camera / vision module")
     parser.add_argument("--frame_interval", type=float, default=1.0, help="Seconds between camera frames sent to Gemini")
     parser.add_argument("--log-db", type=str, default=None, help="SQLite file for the text transcript (e.g. conversations.db)")
+    parser.add_argument("--participant", type=str, default=None, help="Participant ID for --log-db; asked in the console if omitted")
     parser.add_argument("--debug-ui", action="store_true", help="Stream camera and transcript to the debug-ui page on localhost")
     parser.add_argument("--debug-ui-port", type=int, default=DEFAULT_PORT, help=f"Port for --debug-ui (default {DEFAULT_PORT})")
     parser.add_argument("--gui", action="store_true", help="Enable the Golem behaviour layer and debug panel")
@@ -179,6 +207,8 @@ if __name__ == "__main__":
     parser.add_argument("--exit-distance", type=float, default=1.5, help="Metres: farther than this leaves the interaction zone (--interaction)")
     parser.add_argument("--debug", action="store_true", help="Print debug info from the modules")
     args = parser.parse_args()
+    if args.participant and not args.log_db:
+        parser.error("--participant needs --log-db")
     if args.interaction and not args.gui:
         parser.error("--interaction requires --gui")
     if args.interaction and args.no_vision:
