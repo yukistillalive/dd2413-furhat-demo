@@ -15,6 +15,10 @@ A question is skipped ("That's completely fine. Let's move on.") when:
     the participant stays silent (~15 s prompt, ~15 s more), or the experimenter types `skip`.
 Gemini's "concern" flag: one caring line, alert the experimenter, next question.
 
+A short "sorry?" / "can you repeat that?" (is_repeat_request) or the experimenter's `repeat`
+makes the robot say "Of course." and the last question again (the main question or the
+follow-up, word for word). It is not an answer; at most MAX_REPEATS per answer.
+
 Two fixed lines in a row (introduction, the transition or skip line before the next
 question) are separated by PAUSE_BETWEEN_LINES_S. An unexpected error in one round or
 one question is printed and logged as an "error" event; the interview goes on with the
@@ -69,15 +73,24 @@ def _normalize(text: str) -> list[str]:
     return re.sub(r"[^a-z'\s]", " ", text).split()
 
 
-def is_skip_request(text: str) -> bool:
-    """A short answer (<= SKIP_MAX_WORDS words) that asks to skip the question."""
+def _matches(text: str, max_words: int, patterns) -> bool:
     words = _normalize(text)
-    if not words or len(words) > script.SKIP_MAX_WORDS:
+    if not words or len(words) > max_words:
         return False
     while words and words[0] in script.SKIP_LEADING_WORDS:
         words.pop(0)
     phrase = " ".join(words)
-    return bool(phrase) and any(re.search(p, phrase) for p in script.SKIP_PATTERNS)
+    return bool(phrase) and any(re.search(p, phrase) for p in patterns)
+
+
+def is_skip_request(text: str) -> bool:
+    """A short answer (<= SKIP_MAX_WORDS words) that asks to skip the question."""
+    return _matches(text, script.SKIP_MAX_WORDS, script.SKIP_PATTERNS)
+
+
+def is_repeat_request(text: str) -> bool:
+    """A short utterance (<= REPEAT_MAX_WORDS words) asking to hear the question again."""
+    return _matches(text, script.REPEAT_MAX_WORDS, script.REPEAT_PATTERNS)
 
 
 def is_noise(text: str) -> bool:
@@ -112,6 +125,11 @@ def parse_interview_reply(raw: str) -> InterviewReply:
 @dataclass(frozen=True)
 class Skipped:
     reason: str   # "silence" | "experimenter"
+
+
+@dataclass(frozen=True)
+class RepeatRequest:
+    by: str   # "experimenter" (terminal `repeat`)
 
 
 def _merge_roles(contents: list[types.Content]) -> list[types.Content]:
@@ -152,6 +170,7 @@ class InterviewConversation(RealtimeConversation):
         self.transition_line = script.TRANSITION_LINE
         self._just_spoke = False   # the robot's last action was speaking (no listen since)
         self._skip_requested = False
+        self._repeat_requested = False
         self._ctx: dict = {}   # question / round written with every message
         self._reset_interview()
 
@@ -177,6 +196,7 @@ class InterviewConversation(RealtimeConversation):
         self._silent_since = None
         self._silence_stage = 0
         self._skip_requested = False
+        self._repeat_requested = False
         self._just_spoke = False
         if self.gui:
             self.gui.idle.mode = "listening"
@@ -188,6 +208,7 @@ class InterviewConversation(RealtimeConversation):
         self.participant = participant
         self._reset_interview()
         self._skip_requested = False
+        self._repeat_requested = False
         if self.log:
             await self.log.end_session()
             await self.log.start_session(self.model, self.scenario.scenario.name,
@@ -199,6 +220,17 @@ class InterviewConversation(RealtimeConversation):
         if not self._session_active or self.finished or not self.intro_done:
             return False
         self._skip_requested = True
+        future = self._listen_future
+        if future and not future.done():
+            future.set_result("")
+            asyncio.get_running_loop().create_task(self._quiet_listen_stop())
+        return True
+
+    def request_repeat(self) -> bool:
+        """Terminal `repeat`: say the last question again (now if listening, else at the next listen)."""
+        if not self._session_active or self.finished or not self.intro_done:
+            return False
+        self._repeat_requested = True
         future = self._listen_future
         if future and not future.done():
             future.set_result("")
@@ -326,9 +358,11 @@ class InterviewConversation(RealtimeConversation):
         self.round = 0
         self._ctx = {"question": qid, "round": 0}
         self._skip_requested = False
+        self._repeat_requested = False
         await self._log_event("question", qid)
         await self._say(question, "question")
-        answers = 0
+        last_asked = question   # what a repeat request repeats: the question or the latest follow-up
+        answers = repeats = 0
         while answers < self.rounds:
             if not self._alive(session_id):
                 return None
@@ -338,7 +372,14 @@ class InterviewConversation(RealtimeConversation):
             if isinstance(heard, Skipped):
                 await self._skip(qid, heard.reason)
                 return "skipped"
+            if isinstance(heard, RepeatRequest) or is_repeat_request(heard):
+                repeats += 1
+                request = "" if isinstance(heard, RepeatRequest) else heard
+                by = heard.by if isinstance(heard, RepeatRequest) else "participant"
+                await self._repeat(qid, answers + 1, last_asked, repeats, by, request)
+                continue   # not an answer: listen again for the same round
             answers += 1
+            repeats = 0
             self.round = answers
             self._ctx = {"question": qid, "round": answers}
             print(f"User ({qid} {answers}/{self.rounds}): {heard}")
@@ -371,6 +412,7 @@ class InterviewConversation(RealtimeConversation):
                 if not reply.fallback:
                     await self._log_event("followup", f"{qid} followup {answers}: {direction}")
                 await self._say(reply.say, "reply")
+                last_asked = reply.say
             except Exception as e:   # this round is lost; go on with the next answer
                 await self._report_error(f"{qid} round {answers}", e)
             finally:
@@ -379,7 +421,7 @@ class InterviewConversation(RealtimeConversation):
         return "answered"   # not reached: the last answer returns above
 
     async def _listen_turn(self, session_id: int, qid: str):
-        """One answer: the text, Skipped(...), or None when the session ended."""
+        """One answer: the text, Skipped(...), RepeatRequest(...), or None when the session ended."""
         self._silent_since = None
         self._silence_stage = 0
         while True:
@@ -387,6 +429,9 @@ class InterviewConversation(RealtimeConversation):
                 return None
             if self._skip_requested:
                 return Skipped("experimenter")
+            if self._repeat_requested:
+                self._repeat_requested = False
+                return RepeatRequest("experimenter")
             if self._silent_since is None:
                 self._silent_since = self.clock()
             self._just_spoke = False
@@ -395,6 +440,9 @@ class InterviewConversation(RealtimeConversation):
                 return None
             if self._skip_requested:
                 return Skipped("experimenter")
+            if self._repeat_requested:
+                self._repeat_requested = False
+                return RepeatRequest("experimenter")
             if heard and not is_noise(heard):
                 self._heard_at = time.monotonic()   # response-time measurement
                 self._silent_since = None
@@ -454,6 +502,22 @@ class InterviewConversation(RealtimeConversation):
                 await perform(self.gui.face, reply.emotion)
             except Exception as e:
                 print(f"[experiment] expression failed: {e}")
+
+    async def _repeat(self, qid: str, turn: int, last_asked: str, count: int, by: str, request: str):
+        """Say "Of course." and the last question again; past MAX_REPEATS only the skip hint."""
+        if request:
+            print(f"User ({qid}, asks to repeat): {request}")
+            await self._log_message("user", request, source="repeat_request")
+            self._remember("user", request)
+        if count > script.MAX_REPEATS:
+            await self._log_event("repeat", f"{qid} round {turn}: limit reached ({by})")
+            await self._say(script.REPEAT_LIMIT_LINE, "repeat_limit")
+            return
+        print(f"[experiment] repeat {qid} round {turn} ({count}/{script.MAX_REPEATS}, {by})")
+        await self._log_event("repeat", f"{qid} round {turn}: {count}/{script.MAX_REPEATS} ({by})")
+        if script.REPEAT_PREFIX:
+            await self._say(script.REPEAT_PREFIX, "repeat")
+        await self._say(last_asked, "repeat")   # PAUSE_BETWEEN_LINES_S after the prefix
 
     async def _skip(self, qid: str, reason: str):
         self._skip_requested = False

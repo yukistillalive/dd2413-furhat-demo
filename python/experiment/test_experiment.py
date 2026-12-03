@@ -23,7 +23,7 @@ from store import ConversationLog
 from experiment import script
 from experiment.app import Experiment
 from experiment.conditions import ExperimentScenarioManager, interaction_config, make_scenario
-from experiment.interview import InterviewConversation, is_skip_request, validate_questions
+from experiment.interview import InterviewConversation, is_repeat_request, is_skip_request, validate_questions
 
 SILENCE = ("", script.NO_SPEECH_TIMEOUT_S)
 # empty listens until the silence prompt (and again until the skip): SILENCE_S rounded up to 5 s
@@ -244,6 +244,7 @@ class InterviewFlowTests(ExperimentRig):
         phrases = self.furhat.listen_config["phrases"]
         self.assertNotIn("golem mode", phrases, "no voice mode switching in the experiment")
         self.assertIn("skip", phrases)
+        self.assertIn("repeat", phrases)
 
 
 class SkipTests(ExperimentRig):
@@ -315,6 +316,90 @@ class SkipTests(ExperimentRig):
                      "I would rather not have gone to work but I did it anyway because I had to",
                      "We played the next question game", "", "it was nice"):
             self.assertFalse(is_skip_request(text), text)
+
+
+class RepeatTests(ExperimentRig):
+    OF_COURSE = script.REPEAT_PREFIX
+
+    async def test_repeat_the_question(self):
+        path = os.path.join(tempfile.mkdtemp(), "study.db")
+        await self.build([("Sorry, can you repeat that?", 1.0)] + answers(3), questions=script.QUESTIONS[:1], db=path)
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, self.OF_COURSE, Q1, FOLLOW, FOLLOW, script.CLOSING],
+                         "the request is not an answer: still three answers after it")
+        self.assertEqual(len(self.prompts), 2, "a repeat needs no Gemini call")
+        self.assertEqual(self.events("repeat"), ["Q1 round 1: 1/2 (participant)"])
+        await self.conv.stop()
+        await asyncio.wait({self.task}, timeout=2)
+        self.log.close()
+        self.log = None
+        rows = sqlite3.connect(path).execute(
+            "SELECT role, source, round FROM messages WHERE source LIKE 'repeat%' OR source = 'asr' ORDER BY id").fetchall()
+        self.assertEqual(rows[:4], [("user", "repeat_request", 0), ("robot", "repeat", 0), ("robot", "repeat", 0),
+                                    ("user", "asr", 1)], "the request is logged apart from the answers")
+
+    async def test_repeat_the_follow_up_word_for_word(self):
+        await self.build(answers(1) + [("Pardon?", 1.0)] + answers(2), questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, FOLLOW, self.OF_COURSE, FOLLOW, FOLLOW, script.CLOSING])
+        self.assertEqual(len(self.prompts), 2, "the follow-up is repeated, not regenerated")
+        self.assertEqual(self.events("repeat"), ["Q1 round 2: 1/2 (participant)"])
+
+    async def test_at_most_two_repeats(self):
+        sorry = ("What?", 1.0)
+        await self.build([sorry, sorry, sorry, sorry] + answers(3), questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        o = self.OF_COURSE
+        self.assertEqual(self.spoken(), [*INTRO_N, Q1, o, Q1, o, Q1, script.REPEAT_LIMIT_LINE, script.REPEAT_LIMIT_LINE,
+                                         FOLLOW, FOLLOW, script.CLOSING])
+        self.assertEqual(self.events("repeat")[2:], ["Q1 round 1: limit reached (participant)"] * 2)
+
+    async def test_the_limit_is_per_answer(self):
+        sorry = ("Sorry?", 1.0)
+        await self.build([sorry, sorry, answers(1)[0], sorry, sorry] + answers(2), questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: self.conv.finished)
+        self.assertNotIn(script.REPEAT_LIMIT_LINE, self.spoken())
+        self.assertEqual(self.spoken().count(self.OF_COURSE), 4)
+
+    async def test_experimenter_repeat(self):
+        await self.build([], questions=script.QUESTIONS[:1])
+        await self.walk_in()
+        await self.until(lambda: Q1 in self.spoken() and self.conv._listen_future is not None)
+        out = await self.experiment.command("repeat")
+        self.assertIn("Q1", out)
+        await self.until(lambda: self.spoken().count(Q1) == 2)
+        self.assertEqual(self.spoken()[-3:], [Q1, self.OF_COURSE, Q1])
+        self.assertEqual(self.events("repeat"), ["Q1 round 1: 1/2 (experimenter)"])
+
+    async def test_pause_after_of_course(self):
+        await self.build([("Sorry?", 1.0)], questions=script.QUESTIONS[:1])
+        self.conv.pause_s = 0.3
+        times = []
+        speak = self.furhat.request_speak_text
+
+        async def timed(text, *a, **kw):
+            times.append(asyncio.get_running_loop().time())
+            await speak(text, *a, **kw)
+        self.furhat.request_speak_text = timed
+        await self.walk_in()
+        await self.until(lambda: self.spoken().count(Q1) == 2)
+        self.assertEqual(self.spoken()[-2:], [self.OF_COURSE, Q1])
+        self.assertGreaterEqual(times[-1] - times[-2], 0.3)
+
+    def test_repeat_words(self):
+        for text in ("repeat", "Repeat, please.", "Sorry?", "Pardon?", "What?", "Excuse me?", "Come again?",
+                     "Sorry, can you repeat that?", "Could you please repeat the question?",
+                     "Um, can you say that again?", "I didn't catch that", "What was the question?"):
+            self.assertTrue(is_repeat_request(text), text)
+            self.assertFalse(is_skip_request(text), text)
+        for text in ("I had to repeat the exam", "Sorry, I was busy all week", "I didn't get the job",
+                     "What a week", "What I did was go hiking with friends",
+                     "My teacher asked us to repeat the lesson every day", "", "skip"):
+            self.assertFalse(is_repeat_request(text), text)
 
 
 class RobustnessTests(ExperimentRig):

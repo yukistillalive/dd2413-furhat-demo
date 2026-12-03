@@ -91,6 +91,22 @@ after the last answer, the silence prompt and "Hmm..." have no extra pause.
 `[experiment] ERROR in ...` and logged as an `error` event; the interview goes on with the
 next round (or the next question). It never shuts the program down.
 
+**Repeating a question:** if the participant did not catch the question, the robot says
+"Of course.", pauses 1 s and says the last thing it asked again: the main question, or the
+follow-up word for word (no new Gemini call). Triggers:
+
+- a short utterance (≤ 8 words) asking for it: "repeat (please)", "sorry?", "pardon?",
+  "what?", "excuse me?", "come again?", "can you repeat that?", "could you say that again?",
+  "I didn't catch / hear / understand that", "what was the question?" (`REPEAT_PATTERNS`;
+  "I had to repeat the exam" or "Sorry, I was busy" are answers). A bare "sorry" counts:
+  the recognizer drops the question mark;
+- the experimenter types `repeat`.
+
+A repeat request is not an answer (the round stays the same, the silence count restarts).
+At most `MAX_REPEATS` (2) per answer; a third request gets "No problem. If you'd rather not
+answer, you can just say skip." instead. The lead-in, the limit and the limit line are in
+`script.py` (`REPEAT_PREFIX = ""` repeats without "Of course.").
+
 **Skipping a question** ("That's completely fine. Let's move on." then the next question):
 
 - a short answer (≤ 10 words) that is a skip request: "skip", "pass", "I'll pass", "next
@@ -124,6 +140,7 @@ golem condition coming back from the far zone goes through the summoning ritual 
 |---|---|
 | `next P02` | close the current participant: new log session for P02, interview from the start, robot DORMANT. Someone still standing in front of the robot is ignored until they leave the camera view; P02 then walks up. |
 | `skip` | skip the current question (immediately while the robot is listening, otherwise right after the current line) |
+| `repeat` | "Of course." and the last question or follow-up again (immediately while listening, otherwise at the next listen) |
 | `status` | participant, condition, robot state, question, round, finished or not |
 | `help` | list the commands |
 
@@ -162,7 +179,10 @@ One `sessions` row per participant (`participant`, `condition`). Messages carry 
 (`Q1`...) and `round` (0 = the question itself, 1..N = the answer number; robot lines
 carry the number of answers given so far). `messages.source`: `intro`, `question`, `asr`
 (participant), `reply` (Gemini's follow-up or the fallback), `transition` ("Okay."), `skip`,
-`silence_prompt`, `filler`, `closing`, `welcome_back`, `summon` (golem only). Events:
+`silence_prompt`, `filler`, `closing`, `welcome_back`, `summon` (golem only),
+`repeat_request` (participant asking to repeat; not an answer, so not `asr`), `repeat`
+("Of course." and the repeated question), `repeat_limit`. Events: `repeat` (`Q2 round 1:
+1/2 (participant)`, `... limit reached ...`),
 `question` (Q id), `followup` (`Q1 followup 1: how they felt during it`, for every follow-up
 Gemini wrote), `skip` (`Q1: keyword: ...`, `Q1: model`, `Q1: silence`, `Q1: experimenter`),
 `concern`, `fallback` (`Q2 round 1: timeout after 10 s`, ...), `error` (`Q1 round 2:
@@ -184,13 +204,18 @@ SELECT s.condition, s.participant,
 SELECT s.condition, m.question, COUNT(*) AS answers,
        ROUND(AVG(LENGTH(TRIM(m.text)) - LENGTH(REPLACE(TRIM(m.text), ' ', '')) + 1), 1) AS avg_words
   FROM messages m JOIN sessions s ON s.id = m.session_id
- WHERE m.role = 'user' GROUP BY s.condition, m.question ORDER BY m.question, s.condition;
+ WHERE m.role = 'user' AND m.source = 'asr' GROUP BY s.condition, m.question ORDER BY m.question, s.condition;
 
 -- total words spoken by each participant
 SELECT s.condition, s.participant,
        SUM(LENGTH(TRIM(m.text)) - LENGTH(REPLACE(TRIM(m.text), ' ', '')) + 1) AS words
   FROM messages m JOIN sessions s ON s.id = m.session_id
- WHERE m.role = 'user' GROUP BY s.id ORDER BY s.condition;
+ WHERE m.role = 'user' AND m.source = 'asr' GROUP BY s.id ORDER BY s.condition;
+
+-- repeat requests per participant (did one condition need more repeats?)
+SELECT s.condition, s.participant, COUNT(*) AS repeats
+  FROM events e JOIN sessions s ON s.id = e.session_id
+ WHERE e.type = 'repeat' GROUP BY s.id ORDER BY s.condition;
 
 -- skips by condition and reason
 SELECT s.condition, SUBSTR(e.detail, 1, 2) AS question,

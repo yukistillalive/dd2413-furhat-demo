@@ -118,7 +118,33 @@ SKIP_LEADING_WORDS = ("um", "uh", "uhh", "erm", "er", "hmm", "so", "well", "okay
 # Utterances made only of these words are noise, not an answer (the robot keeps listening).
 NOISE_WORDS = ("um", "uh", "uhh", "erm", "er", "hmm", "hm", "ah", "oh", "mm", "mhm")
 # Words Furhat's recognizer should prefer.
-LISTEN_PHRASES = ("skip", "pass", "next question", "I'd rather not say")
+LISTEN_PHRASES = ("skip", "pass", "next question", "I'd rather not say",
+                  "repeat", "say that again", "pardon")
+
+# ---- Repeat ----
+# The participant did not catch the last question (the main question or the follow-up):
+# the robot says REPEAT_PREFIX, pauses PAUSE_BETWEEN_LINES_S and says that question again,
+# word for word (a follow-up is not regenerated). A repeat request is not an answer.
+# At most MAX_REPEATS per answer; after that a request gets REPEAT_LIMIT_LINE instead.
+REPEAT_PREFIX = "Of course."        # "" = repeat without a lead-in
+MAX_REPEATS = 2
+REPEAT_LIMIT_LINE = "No problem. If you'd rather not answer, you can just say skip."
+# A repeat request has at most REPEAT_MAX_WORDS words and matches one of these (same
+# normalisation as the skip words). Narrow on purpose: "I had to repeat the exam",
+# "Sorry, I was busy" or "I didn't get the job" are answers.
+REPEAT_MAX_WORDS = 8
+REPEAT_PATTERNS = (
+    # the whole utterance is a "huh?": "sorry?", "pardon?", "what?", "excuse me?", "come again?"
+    r"^(sorry|pardon|pardon me|what|huh|excuse me|come again|sorry what|what sorry)( please)?$",
+    # "repeat", "repeat please", "can you repeat that", "sorry, could you please repeat the question"
+    r"^(sorry |excuse me |pardon )?((can|could|would|will) you (please )?)?(please )?repeat\b",
+    r"\b(say|ask|read) (that|it|this|the question) (again|one more time)\b",
+    r"\bcome again\b",
+    r"\bi (did not|didn't|didnt|don't|dont|do not|couldn't|couldnt|could not) "
+    r"(catch|hear|understand) (that|it|you|the question|what you said)\b",
+    r"\bwhat (was|is) the question\b",
+    r"^what did you (say|ask)\b",
+)
 
 # ---- Gemini (identical for both conditions) ----
 

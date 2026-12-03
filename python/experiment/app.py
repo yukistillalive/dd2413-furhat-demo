@@ -6,6 +6,7 @@ experimenter's terminal commands:
 
     next <ID>   new participant: new log session, interview from the start, robot DORMANT
     skip        skip the current question
+    repeat      say the last question (or follow-up) again
     status      print participant, question, round, robot state
 """
 import asyncio
@@ -24,7 +25,7 @@ from . import script
 from .conditions import ExperimentScenarioManager, interaction_config
 from .interview import InterviewConversation
 
-HELP = "Commands: next <ID> | skip | status | help"
+HELP = "Commands: next <ID> | skip | repeat | status | help"
 
 
 class Experiment:
@@ -48,6 +49,10 @@ class Experiment:
             if self.conversation.request_skip():
                 return f"Skipping {self.conversation.question_id}."
             return "Nothing to skip: the robot is not in a question right now."
+        if name == "repeat":
+            if self.conversation.request_repeat():
+                return f"Repeating the last question of {self.conversation.question_id}."
+            return "Nothing to repeat: the robot is not in a question right now."
         if name == "status":
             return self.status()
         if name in ("help", "?"):
