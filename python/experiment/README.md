@@ -12,7 +12,11 @@ python main.py --experiment golem  --participant P02 --log-db study.db
 `--experiment` turns on `--gui` and `--interaction`. Other options: `--rounds N` (answers
 per question, default 3), `--host`, `--enter-distance` / `--exit-distance` (default 1.2 /
 1.5 m), `--model`, `--debug`, `--debug-ui`. `--scenario`, `--prompt`, `--golem-face` and
-`--no-vision` are refused in this mode. Keep **one** `--log-db` file for the whole study.
+`--no-vision` are refused in this mode. `--log-db` and `--participant` are required (the
+console does not ask for the ID, unlike the lab demo). Keep **one** `--log-db` file for the
+whole study. If the ID already has a session in that file, a WARNING is printed at start-up
+(and on `next <ID>`); nothing waits for a confirmation, so read it and restart (or type
+`next <ID>` with the right ID) if it was a typo.
 
 All texts (introduction, questions, closing, prompts, skip words, Gemini prompt, LED
 colours) are in [`script.py`](script.py). Edit that file only.
@@ -138,7 +142,7 @@ golem condition coming back from the far zone goes through the summoning ritual 
 
 | command | what it does |
 |---|---|
-| `next P02` | close the current participant: new log session for P02, interview from the start, robot DORMANT. Someone still standing in front of the robot is ignored until they leave the camera view; P02 then walks up. |
+| `next P02` | close the current participant: the log session ends, a new one starts with `participant_id` P02 (WARNING if P02 is already in the file), interview from the start, robot DORMANT. Someone still standing in front of the robot is ignored until they leave the camera view; P02 then walks up. |
 | `skip` | skip the current question (immediately while the robot is listening, otherwise right after the current line) |
 | `repeat` | "Of course." and the last question or follow-up again (immediately while listening, otherwise at the next listen) |
 | `status` | participant, condition, robot state, question, round, finished or not |
@@ -175,7 +179,9 @@ mode" does not switch either.
 
 ## Log (`--log-db`)
 
-One `sessions` row per participant (`participant`, `condition`). Messages carry `question`
+One `sessions` row per participant (`participant_id`, `condition`); `next <ID>` closes the
+current session and opens one for the next ID in the same run. Messages and events carry `t`
+(seconds since that session started). Messages carry `question`
 (`Q1`...) and `round` (0 = the question itself, 1..N = the answer number; robot lines
 carry the number of answers given so far). `messages.source`: `intro`, `question`, `asr`
 (participant), `reply` (Gemini's follow-up or the fallback), `transition` ("Okay."), `skip`,
@@ -186,19 +192,19 @@ carry the number of answers given so far). `messages.source`: `intro`, `question
 `question` (Q id), `followup` (`Q1 followup 1: how they felt during it`, for every follow-up
 Gemini wrote), `skip` (`Q1: keyword: ...`, `Q1: model`, `Q1: silence`, `Q1: experimenter`),
 `concern`, `fallback` (`Q2 round 1: timeout after 10 s`, ...), `error` (`Q1 round 2:
-TypeError: ...`), `silence`, `session`, `interview`. Visits, transitions and
-perception are logged as in the lab demo (see `store/README.md`).
+TypeError: ...`), `silence`, `session`, `interview`. As in the lab demo, distance,
+tracking and state transitions are not stored (see `store/README.md`).
 
 ```sql
 -- one participant's interview as a transcript
-SELECT m.question, m.round, m.role, m.source, m.text
+SELECT m.t, m.question, m.round, m.role, m.source, m.text
   FROM messages m JOIN sessions s ON s.id = m.session_id
- WHERE s.participant = 'P01' ORDER BY m.id;
+ WHERE s.participant_id = 'P01' ORDER BY m.id;
 
 -- participants per condition, and whether they finished
-SELECT s.condition, s.participant,
+SELECT s.condition, s.participant_id,
        EXISTS(SELECT 1 FROM events e WHERE e.session_id = s.id AND e.type = 'interview') AS finished
-  FROM sessions s WHERE s.participant IS NOT NULL ORDER BY s.condition, s.participant;
+  FROM sessions s WHERE s.participant_id IS NOT NULL ORDER BY s.condition, s.participant_id;
 
 -- answer length (words) per condition and question
 SELECT s.condition, m.question, COUNT(*) AS answers,
@@ -207,13 +213,13 @@ SELECT s.condition, m.question, COUNT(*) AS answers,
  WHERE m.role = 'user' AND m.source = 'asr' GROUP BY s.condition, m.question ORDER BY m.question, s.condition;
 
 -- total words spoken by each participant
-SELECT s.condition, s.participant,
+SELECT s.condition, s.participant_id,
        SUM(LENGTH(TRIM(m.text)) - LENGTH(REPLACE(TRIM(m.text), ' ', '')) + 1) AS words
   FROM messages m JOIN sessions s ON s.id = m.session_id
  WHERE m.role = 'user' AND m.source = 'asr' GROUP BY s.id ORDER BY s.condition;
 
 -- repeat requests per participant (did one condition need more repeats?)
-SELECT s.condition, s.participant, COUNT(*) AS repeats
+SELECT s.condition, s.participant_id, COUNT(*) AS repeats
   FROM events e JOIN sessions s ON s.id = e.session_id
  WHERE e.type = 'repeat' GROUP BY s.id ORDER BY s.condition;
 
@@ -224,15 +230,15 @@ SELECT s.condition, SUBSTR(e.detail, 1, 2) AS question,
  WHERE e.type = 'skip' GROUP BY 1, 2, 3;
 
 -- concerns (check these by hand)
-SELECT s.participant, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
+SELECT s.participant_id, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
  WHERE e.type = 'concern';
 
 -- unexpected errors (the interview went on, check what was lost)
-SELECT s.participant, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
+SELECT s.participant_id, e.ts, e.detail FROM events e JOIN sessions s ON s.id = e.session_id
  WHERE e.type = 'error';
 
 -- each follow-up next to the direction it was meant to follow (check by hand)
-SELECT s.participant, m.question, m.round, e.detail AS direction, m.text AS follow_up
+SELECT s.participant_id, m.question, m.round, e.detail AS direction, m.text AS follow_up
   FROM messages m JOIN sessions s ON s.id = m.session_id
   JOIN events e ON e.session_id = m.session_id AND e.type = 'followup'
    AND e.detail LIKE m.question || ' followup ' || m.round || ':%'
@@ -248,8 +254,7 @@ SELECT s.condition, COUNT(*), ROUND(AVG(m.latency_ms)), MAX(m.latency_ms)
  WHERE m.source = 'reply' GROUP BY s.condition;
 
 -- interview duration per participant (introduction -> closing line)
-SELECT s.condition, s.participant,
-       ROUND((julianday(MAX(m.ts)) - julianday(MIN(m.ts))) * 86400) AS seconds
+SELECT s.condition, s.participant_id, ROUND(MAX(m.t) - MIN(m.t)) AS seconds
   FROM messages m JOIN sessions s ON s.id = m.session_id
  WHERE m.source IN ('intro', 'closing') GROUP BY s.id;
 ```

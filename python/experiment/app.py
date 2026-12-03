@@ -28,6 +28,21 @@ from .interview import InterviewConversation
 HELP = "Commands: next <ID> | skip | repeat | status | help"
 
 
+def reused_id_warning(log: ConversationLog | None, participant: str) -> str:
+    """A warning when the log already has sessions for this ID (typo or reused ID).
+    Only printed: the experimenter is at the terminal, nothing waits for an answer."""
+    if log is None:
+        return ""
+    try:
+        count = log.sessions_for(participant)
+    except Exception:
+        return ""
+    if not count:
+        return ""
+    return (f"WARNING: {participant} already has {count} session(s) in {log.path}. "
+            f"Check the ID; type `next <ID>` again with the right one if this is a mistake.")
+
+
 class Experiment:
     """The running experiment: what the terminal commands act on."""
 
@@ -61,11 +76,13 @@ class Experiment:
 
     async def next_participant(self, participant: str) -> str:
         old = self.conversation.participant
+        warning = reused_id_warning(self.conversation.log, participant)   # before the new session
         self.controller.reset(f"next participant {participant}")
         await self.conversation.new_participant(participant)
-        return (f"Participant {old} closed. Now {participant} ({self.conversation.condition}). "
+        text = (f"Participant {old} closed. Now {participant} ({self.conversation.condition}). "
                 f"The robot sleeps until {participant} walks up to it (someone already standing "
                 f"there must leave the camera view first).")
+        return f"{warning}\n[experiment] {text}" if warning else text
 
     def status(self) -> str:
         s = self.conversation.status()
@@ -111,7 +128,9 @@ async def run_experiment(args):
     await scenario.apply()
     await gui.start(panel_port=args.gui_port, awake=False)
 
-    log = ConversationLog(args.log_db) if args.log_db else None
+    # --log-db and --participant are required with --experiment (main.py): no console question.
+    log = ConversationLog(args.log_db, participant_id=args.participant)
+    warning = reused_id_warning(log, args.participant)
     hub = DebugHub(port=args.debug_ui_port) if args.debug_ui else None
     if hub:
         await hub.start()
@@ -135,11 +154,11 @@ async def run_experiment(args):
         loop.add_signal_handler(sig, lambda: asyncio.create_task(conversation.stop()))
 
     print(f"EXPERIMENT  condition={condition}  participant={args.participant}  rounds={args.rounds}"
-          f"  questions={len(script.QUESTIONS)}  log={args.log_db or '(none!)'}")
+          f"  questions={len(script.QUESTIONS)}  log={args.log_db}")
     print(f"The robot sleeps until someone comes within {args.enter_distance} m"
           f"{' (summoning ritual from the far zone)' if script.SUMMON[condition] else ''}. Ctrl+C to stop.")
-    if not args.log_db:
-        print("WARNING: no --log-db, nothing is recorded.")
+    if warning:
+        print(warning)
     commands = None
     try:
         await vision.start()
@@ -164,5 +183,4 @@ async def run_experiment(args):
         await furhat.disconnect()
         if hub:
             await hub.stop()
-        if log:
-            log.close()
+        log.close()

@@ -100,7 +100,7 @@ class InteractionController:
         self.can_wake = can_wake or (lambda: True)
         self.clock = clock
         self.log = log
-        # Optional ConversationLog: one visit = person_entered until the Golem sleeps again.
+        # Optional ConversationLog: only used to log the summon lines (conversation data).
         self.store = store
         self.state = DORMANT
         self.transitions: list[tuple[float, str, str, str]] = []   # (time, from, to, reason)
@@ -121,17 +121,7 @@ class InteractionController:
         self.log("[interaction] DORMANT (start)")
         await self._act_dormant()
 
-    def _record(self, name: str, *args, **kwargs):
-        """Call a synchronous ConversationLog method. Logging must never break the controller."""
-        if self.store is None:
-            return
-        try:
-            getattr(self.store, name)(*args, **kwargs)
-        except Exception as e:
-            self.log(f"[interaction] log {name} failed: {e}")
-
     async def stop(self):
-        self._record("end_visit", "shutdown")
         task, self._task = self._task, None
         if task and not task.done():
             task.cancel()
@@ -144,8 +134,6 @@ class InteractionController:
             self.decide(state)
         except Exception as e:   # never let a bad snapshot kill the listener
             self.log(f"[interaction] decide failed, keeping {self.state}: {e}")
-        # After decide(): a person_entered in this snapshot has opened the visit already
-        self._record("log_perception", state, self.state)
 
 #核心判断 core
     def decide(self, state: dict):
@@ -231,8 +219,6 @@ class InteractionController:
         self._stepped_back = False
         if self.state != DORMANT:
             self._go(DORMANT, reason, now)
-        else:
-            self._record("end_visit", reason)
 
     @property
     def visitor_present(self) -> bool:
@@ -261,8 +247,6 @@ class InteractionController:
         else:
             self.visitor = Visitor()
             self.log(f"[interaction] new visitor {user_id}")
-            self._record("start_visit", None if user_id is None else str(user_id),
-                         self.scenario.scenario.name)
         self._left_visitor = None
 
     def _on_person_left(self, now: float, user_id):
@@ -271,7 +255,6 @@ class InteractionController:
             return
         if self.state == DORMANT:   # never summoned or greeted: nothing to keep
             self.visitor = None
-            self._record("end_visit", "passed_by")
             return
         # Keep the state; sleep only if nobody is back within the grace window (see decide()).
         self._left_at = now
@@ -290,9 +273,6 @@ class InteractionController:
         self._far_since = None
         self.transitions.append((now, old, new_state, reason))
         self.log(f"[interaction] {old} -> {new_state} ({reason})")
-        self._record("log_transition", old, new_state, reason)
-        if new_state == DORMANT:
-            self._record("end_visit", "left")
         visitor = self.visitor
         if new_state == DORMANT:
             self._launch(self._act_dormant)

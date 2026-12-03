@@ -211,9 +211,7 @@ class InterviewConversation(RealtimeConversation):
         self._repeat_requested = False
         if self.log:
             await self.log.end_session()
-            await self.log.start_session(self.model, self.scenario.scenario.name,
-                                         self.scenario.instruction_text(),
-                                         participant=participant, condition=self.condition)
+            await self._start_log_session()
 
     def request_skip(self) -> bool:
         """Terminal `skip`: skip the current question (now if listening, else after the current line)."""
@@ -257,11 +255,15 @@ class InterviewConversation(RealtimeConversation):
 
     # ---- main loop ----
 
+    async def _start_log_session(self):
+        """One log session per participant: sessions.participant_id + condition."""
+        self.log.participant_id = self.participant
+        await self.log.start_session(self.model, self.scenario.scenario.name,
+                                     self.scenario.instruction_text(), condition=self.condition)
+
     async def run(self):
         if self.log:
-            await self.log.start_session(self.model, self.scenario.scenario.name,
-                                         self.scenario.instruction_text(),
-                                         participant=self.participant, condition=self.condition)
+            await self._start_log_session()
         try:
             try:
                 await self.furhat.request_listen_config(languages=["en-US"], phrases=self.listen_phrases())

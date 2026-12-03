@@ -52,7 +52,7 @@ class FakeFurhat:
     def _say(self, text):
         self.out(f"  {self.clock():6.2f}s   robot: {text}")
 
-    def _record(self, call, **kw):
+    def _note_call(self, call, **kw):
         self.calls.append((self.clock(), call, kw))
 
     def add_handler(self, event_type, handler):
@@ -69,35 +69,35 @@ class FakeFurhat:
             await handler(data or {})
 
     async def request_speak_text(self, text, abort=False, wait=False, monitor_words=False):
-        self._record("speak", text=text)
+        self._note_call("speak", text=text)
         self._say(f'SAY "{text}"')
         if wait:
             await self._dispatch(Events.response_speak_start)
             await self._dispatch(Events.response_speak_end)
 
     async def request_speak_stop(self):
-        self._record("speak_stop")
+        self._note_call("speak_stop")
 
     async def request_listen_stop(self):
-        self._record("listen_stop")
+        self._note_call("listen_stop")
 
     async def request_gesture_start(self, name, intensity=1.0, duration=1.0, wait=False):
-        self._record("gesture", name=name)
+        self._note_call("gesture", name=name)
         self._say(f"gesture {name}")
 
     async def request_face_params(self, params):
-        self._record("face_params", params=params)
+        self._note_call("face_params", params=params)
 
     async def request_attend_user(self, user_id="closest"):
-        self._record("attend_user")
+        self._note_call("attend_user")
         self._say("gaze -> user")
 
     async def request_attend_location(self, x, y, z):
-        self._record("attend_location", x=x, y=y, z=z)
+        self._note_call("attend_location", x=x, y=y, z=z)
         self._say(f"gaze -> ({x:+.1f}, {y:+.1f}, {z:.1f})")
 
     async def request_led_set(self, color):
-        self._record("led", color=color)
+        self._note_call("led", color=color)
         if color.upper() in BREATHING:
             if not self._breathing:
                 self._say("LED breathing gold (scenario pattern)")
@@ -110,16 +110,16 @@ class FakeFurhat:
         return {"voice_id": "fake-voice"}
 
     async def request_voice_config(self, **kw):
-        self._record("voice_config", **kw)
+        self._note_call("voice_config", **kw)
 
     async def request_face_status(self):
         return {"face_id": "fake-face", "face_list": ["fake-face"]}
 
     async def request_face_config(self, **kw):
-        self._record("face_config", **kw)
+        self._note_call("face_config", **kw)
 
     async def send_event(self, event):
-        self._record("event", **event)
+        self._note_call("event", **event)
 
 
 class FakeConversation:
@@ -276,12 +276,8 @@ EXPECTED = {
 
 # ---- replay ----
 
-async def replay(name, samples, enter=1.2, exit_=1.5, out=print, error_window=None, rest_after=None,
-                 store=None):
-    """Feed samples through tracker + controller. Returns a result dict.
-
-    store: optional ConversationLog the controller writes visits/transitions to (None = no log).
-    """
+async def replay(name, samples, enter=1.2, exit_=1.5, out=print, error_window=None, rest_after=None):
+    """Feed samples through tracker + controller. Returns a result dict."""
     clock = SimClock()
     furhat = FakeFurhat(clock, out)
     conversation = FakeConversation(clock, out, rest_after=rest_after)
@@ -291,7 +287,7 @@ async def replay(name, samples, enter=1.2, exit_=1.5, out=print, error_window=No
     gui = GolemGUI(furhat)
     gui.face.led_allowed = lambda: not scenario.owns_led()
     log = lambda text: out(f"  {clock():6.2f}s {text}")
-    controller = InteractionController(furhat, gui, conversation, scenario, clock=clock, log=log, store=store)
+    controller = InteractionController(furhat, gui, conversation, scenario, clock=clock, log=log)
     tracker = PerceptionTracker(PerceptionConfig(enter_distance_m=enter, exit_distance_m=exit_,
                                                  distance_unit="m"), clock=clock)
 

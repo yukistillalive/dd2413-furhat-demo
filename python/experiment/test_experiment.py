@@ -645,6 +645,22 @@ class ConditionTests(unittest.TestCase):
 
 
 class DatabaseTests(ExperimentRig):
+    async def test_reused_id_gives_a_warning_but_does_not_block(self):
+        path = os.path.join(tempfile.mkdtemp(), "study.db")
+        await self.build([], questions=script.QUESTIONS[:1], db=path)
+        await asyncio.sleep(0.1)   # P01's session is written by run()
+        out = await self.experiment.command("next P01")
+        self.assertIn("WARNING: P01 already has 1 session(s)", out)
+        self.assertIn("Now P01", out, "the switch still happens")
+        await asyncio.sleep(0.1)
+        await self.conv.stop()
+        await asyncio.wait({self.task}, timeout=2)
+        self.log.close()
+        self.log = None
+        rows = sqlite3.connect(path).execute("SELECT participant_id FROM sessions").fetchall()
+        self.assertEqual(rows, [("P01",), ("P01",)])
+
+
     async def test_participant_question_and_round_are_logged(self):
         path = os.path.join(tempfile.mkdtemp(), "study.db")
         await self.build(answers(2) + [("skip", 1.0)], rounds=2, questions=questions(1, 1), db=path)
@@ -652,15 +668,20 @@ class DatabaseTests(ExperimentRig):
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
         await self.until(lambda: self.controller.state == RESTING)
-        await self.experiment.command("next P02")
+        out = await self.experiment.command("next P02")
+        self.assertNotIn("WARNING", out, "P02 is new")
         await asyncio.sleep(0.2)
+        self.assertEqual(self.log.participant_id, "P02", "next <ID> sets the log's participant")
         await self.conv.stop()
         await asyncio.wait({self.task}, timeout=2)
         self.log.close()
         self.log = None
         db = sqlite3.connect(path)
-        sessions = db.execute("SELECT id, participant, condition FROM sessions ORDER BY id").fetchall()
-        self.assertEqual([(p, c) for _, p, c in sessions], [("P01", "normal"), ("P02", "normal")])
+        sessions = db.execute("SELECT id, participant_id, condition, ended_at FROM sessions ORDER BY id").fetchall()
+        self.assertEqual([(p, c) for _, p, c, _ in sessions], [("P01", "normal"), ("P02", "normal")])
+        self.assertTrue(all(ended for *_, ended in sessions), "both sessions are closed")
+        times = [t for (t,) in db.execute("SELECT t FROM messages WHERE session_id=? ORDER BY id", (sessions[0][0],))]
+        self.assertTrue(all(t is not None for t in times) and times == sorted(times), "t since the session start")
         first = sessions[0][0]
         rows = db.execute("SELECT role, source, question, round, text FROM messages WHERE session_id=? ORDER BY id",
                           (first,)).fetchall()
