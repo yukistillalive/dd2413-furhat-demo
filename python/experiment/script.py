@@ -103,7 +103,7 @@ NO_SPEECH_TIMEOUT_S = 5.0
 SILENCE_S = 14.0
 # Pause that ends an answer. Longer than the lab demo (1.8 s): people pause while telling
 # something personal.
-END_SPEECH_TIMEOUT_S = 2.5
+END_SPEECH_TIMEOUT_S = 5
 
 # ---- Skip words ----
 # An answer counts as "skip" when it has at most SKIP_MAX_WORDS words and matches one of

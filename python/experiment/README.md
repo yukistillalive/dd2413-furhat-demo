@@ -78,7 +78,7 @@ transition line after a skip or a concern line, and none before the closing.
 
 While Gemini works the face is in "thinking"; after 3 s it says "Hmm...". If Gemini fails
 or takes longer than 10 s, the fixed follow-up "Could you tell me a little more about
-that?" is used, so the interview never stops. Furhat waits 2.5 s of pause before it decides
+that?" is used, so the interview never stops. Furhat waits 5 s of pause before it decides
 an answer is over (lab demo: 1.8 s).
 
 **Pace:** when the robot says two fixed lines in a row it pauses `PAUSE_BETWEEN_LINES_S`

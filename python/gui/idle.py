@@ -1,4 +1,7 @@
 """Background behaviour so the Golem never looks frozen: blinks, glances and a thinking mode."""
+#它做两件事：后台一直在跑的小动作：每隔几秒眨眼、偶尔移动视线；
+#根据对话的阶段切换"模式"：在听、在说、在想，每种模式下的样子不一样。
+#让魔像醒着的时候不会僵住：后台随机眨眼、偶尔移动视线；同时根据"在听、在想、在说"切换样子，比如等回答时会做思考表情、往上看。
 import asyncio
 import logging
 import random
@@ -42,7 +45,7 @@ class IdleBehaviour:
                 pass
             self._task = None
 
-    # ---- Hooks (safe to call more than once) ----
+    # ---- Hooks (safe to call more than once) ----根据对话阶段切换模式
 
     async def on_robot_speak_start(self, _event=None):
         self.face.speaking = True
@@ -82,7 +85,7 @@ class IdleBehaviour:
         if self.face.expression == "thinking" and self.golem.awake:
             await perform(self.face, "neutral")
 
-    # ---- Background loop ----
+    # ---- Background loop ----后台循环的动作
 
     async def _run(self):
         while True:

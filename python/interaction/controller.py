@@ -80,7 +80,7 @@ class InteractionConfig:
     # Spoken in SUMMONING: line 1 when it starts, line 2 after summon_repeat_s (max_summons lines).
     summon_lines: tuple[str, ...] = SUMMON_LINES
 
-
+#记录这位访客：召唤了几次、上次什么时候、问候过没有
 @dataclass
 class Visitor:
     summons: int = 0
@@ -111,11 +111,11 @@ class InteractionController:
         self._left_visitor: Visitor | None = None   # set only during the grace window
         self._visitor_close: bool | None = None     # last value sent to conversation.set_visitor_close
         self._stepped_back = False   # RESTING: the visitor has been in the far zone since resting
-        conversation.on_rest = self.rest
+        conversation.on_rest = self.rest #告诉对话模块"沉默太久就叫我的 rest()"
         self._task: asyncio.Task | None = None
 
     # ---- lifecycle ----
-
+#启动时进入沉睡；记录失败不会影响状态机
     async def start(self):
         """Put the robot in DORMANT. Call once before vision starts."""
         self.log("[interaction] DORMANT (start)")
@@ -138,7 +138,7 @@ class InteractionController:
             await asyncio.wait({task})
 
     # ---- perception input (VisionModule.add_state_listener) ----
-
+#视觉的入口，出错只打印，保持原状态
     async def on_state(self, state: dict):
         try:
             self.decide(state)
@@ -147,9 +147,13 @@ class InteractionController:
         # After decide(): a person_entered in this snapshot has opened the visit already
         self._record("log_perception", state, self.state)
 
+#核心判断 core
     def decide(self, state: dict):
         now = self.clock()
+
+        # ① 处理视觉模块发来的事件："来人了" / "人走了"
         self._handle_events(state.get("events") or [], now)
+        # ② 人走后满 5 秒还没人回来 → 沉睡
         if self._left_visitor is not None and now - self._left_at >= self.config.same_visitor_s:
             # Grace window over and nobody came back: now really go to sleep.
             self._left_visitor = None
@@ -160,21 +164,25 @@ class InteractionController:
             return
         visitor = self.visitor
         zone = state.get("zone")
+        # ④ 告诉对话模块"访客在不在交互区"（只有在交互区才计算沉默时间）
         # The conversation prompts a silent visitor only while they stand in the interaction zone.
         close = visitor is not None and bool(state.get("target_visible")) and zone == "interaction"
         if close != self._visitor_close:
             self._visitor_close = close
             self.conversation.set_visitor_close(close)
+        # ⑤ 现在没有访客 → 什么都不做，直接结束
         if visitor is None:
             self._far_since = None
             return
+        # ⑥ 访客暂时看不见，或者区域未知 → 这次先不判断
         if not state.get("target_visible") or zone not in ("far", "interaction"):
             return
         if self.state in (DORMANT, RESTING) and not self.can_wake():
             self._far_since = None
             return
 
-        if self.state == DORMANT:
+        # ⑦ 根据当前状态，决定要不要换状态
+        if self.state == DORMANT: #睡眠
             if zone == "interaction":
                 # Reached before 1.5 s in the far zone, otherwise we would be SUMMONING.
                 self._go(AWAKE, "walked straight in", now)
@@ -183,7 +191,7 @@ class InteractionController:
                     self._far_since = now
                 if now - self._far_since >= self.config.far_dwell_s:
                     self._go(SUMMONING, f"far for {now - self._far_since:.1f} s", now)
-        elif self.state == SUMMONING:
+        elif self.state == SUMMONING: #召唤
             if zone == "interaction":
                 self._go(AWAKE, "came close", now)
             elif (visitor.summons < self.config.max_summons and visitor.last_summon_at is not None
@@ -203,6 +211,7 @@ class InteractionController:
                 self._go(AWAKE, "came back after stepping out", now)
         # AWAKE: only person_left (or the silence farewell, see rest()) ends it
 
+#对话模块说完告别 → 苏醒变休息
     def rest(self, reason: str = "visitor silent after the prompt"):
         """conversation.on_rest: the conversation has ended its session (silence farewell,
         or in the experiment the closing line). Asleep, but the visitor is still there."""
@@ -272,7 +281,7 @@ class InteractionController:
                  f" sleep in {self.config.same_visitor_s:.0f} s unless they come back")
 
     # ---- transitions ----
-
+#换状态、打印原因、叫对应的 _act_ 去做
     def _go(self, new_state: str, reason: str, now: float):
         old = self.state
         if old == new_state:
@@ -299,7 +308,7 @@ class InteractionController:
         elif new_state == AWAKE:
             visitor.greeted = True
             self._launch(self._act_awake, old == RESTING)
-
+#后台执行，新动作取消旧动作
     def _launch(self, action, *args):
         """Run one robot action after cancelling the previous one."""
         previous = self._task
@@ -318,7 +327,7 @@ class InteractionController:
         self._task = asyncio.create_task(runner())
 
     # ---- behaviour (what each state looks like on the robot) ----
-
+#每个状态在机器人上的样子
     async def _act_dormant(self):
         await self.conversation.end_session()
         await self._quietly(self.furhat.request_speak_stop())
@@ -348,14 +357,14 @@ class InteractionController:
         # The conversation already spoke the farewell and ended; end_session() is a no-op then.
         await self.conversation.end_session()
         await self.gui.golem.sleep()
-        await self.scenario.hold_led(self.config.dormant_led)
+        await self.scenario.hold_led(self.config.dormant_led) #休息时的led
 
     async def _act_awake(self, returning: bool = False):
         await self._quietly(self.furhat.request_speak_stop())
         await self.scenario.release_led()
         await self.gui.golem.awaken()
         await self.gui.face.gaze_user()
-        await perform(self.gui.face, "warm")
+        await perform(self.gui.face, "warm") #苏醒时的脸是warm
         if returning:
             # Same visitor woke a resting Golem: short fixed line, no clothing, keep the history.
             self.conversation.start_session(None, self.config.return_line, keep_history=True)

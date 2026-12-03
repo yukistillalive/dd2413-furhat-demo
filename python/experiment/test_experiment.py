@@ -240,7 +240,7 @@ class InterviewFlowTests(ExperimentRig):
         await self.build(answers(1), rounds=1, questions=questions(0))
         await self.walk_in()
         await self.until(lambda: self.conv.finished)
-        self.assertEqual(self.furhat.listen_kwargs["end_speech_timeout"], 2.5)
+        self.assertEqual(self.furhat.listen_kwargs["end_speech_timeout"], script.END_SPEECH_TIMEOUT_S)
         phrases = self.furhat.listen_config["phrases"]
         self.assertNotIn("golem mode", phrases, "no voice mode switching in the experiment")
         self.assertIn("skip", phrases)

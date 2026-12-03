@@ -3,8 +3,10 @@
 In the myth the Golem lives while "emet" (truth) is written on its forehead,
 and returns to clay when the aleph is erased, leaving "met" (death).
 """
-from .face import GolemFace
+#记录魔像是醒着还是睡着
 
+from .face import GolemFace
+#不过魔像模式下这两个颜色都不会生效，在普通模式下使用目前
 EMET_LED = "#c86414"   # awake: ember glow, same as the "neutral" expression
 MET_LED = "#000000"    # dormant: LED off
 
@@ -18,6 +20,7 @@ class Golem:
         self.face = face
         self.state = "dormant"
 
+#一个"是不是醒着"的快捷判断
     @property
     def awake(self) -> bool:
         return self.state == "awake"

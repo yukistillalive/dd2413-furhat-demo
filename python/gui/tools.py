@@ -1,4 +1,5 @@
 """Gemini Live function calling -> Golem behaviour."""
+#本来是用这个来用gimini live控制golem的behaviour 但是现在不用了
 from .expressions import LABELS, perform
 from .golem import Golem
 
